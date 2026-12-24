@@ -5,6 +5,10 @@ impl App {
         let Some((view, _)) = self.shot.clone() else {
             return Task::none();
         };
+        // This one ends by itself, when the installer starts
+        if view == "update" {
+            return Task::none();
+        }
         let room = self
             .home
             .as_ref()

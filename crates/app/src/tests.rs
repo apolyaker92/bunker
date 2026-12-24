@@ -6,6 +6,7 @@ mod chat;
 mod dashboard;
 mod looks;
 mod pictures;
+mod renewal;
 mod signing_in;
 
 use super::*;
@@ -128,12 +129,24 @@ impl Person {
     }
 }
 
+/// The secret key and the public one that the app trusts in tests.
+pub fn update_keys() -> &'static (String, String) {
+    static KEYS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let key = bunker_update::new_key().unwrap();
+        let public = bunker_update::public(&key).unwrap();
+        (key, public)
+    })
+}
+
 fn texts(a: &App) -> Vec<&str> {
     let Some(h) = &a.home else { return vec![] };
     h.now
         .and_then(|id| h.logs.get(&id))
         .map_or(vec![], |l| l.msgs.values().map(|m| m.content.as_str()).collect())
 }
+
+thread_local!(static FILES: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) });
 
 fn server(voice: Option<bunker_server::voice::VoiceConfig>) -> (Rc<Runtime>, String) {
     let rt = Rc::new(Runtime::new().unwrap());
@@ -143,6 +156,7 @@ fn server(voice: Option<bunker_server::voice::VoiceConfig>) -> (Rc<Runtime>, Str
     thread_local!(static SENT: std::cell::RefCell<Option<Folder>> = const { std::cell::RefCell::new(None) });
     let folder = Folder::new(&format!("server-{}", listener.local_addr().unwrap().port()));
     let files = folder.0.clone();
+    FILES.set(files.clone());
     SENT.set(Some(folder));
     rt.spawn(async move {
         bunker_server::serve_in_memory(listener, INVITE, voice, files)

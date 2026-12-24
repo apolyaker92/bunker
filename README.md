@@ -15,6 +15,7 @@ and the desktop client are both written in Rust.
 - Calls with screen sharing up to 1080p, volume per person, and a noise filter that runs on your own computer
 - Custom emoji, and GIFs from your computer or from Giphy
 - Invite codes instead of open sign-up, and no email addresses
+- On Windows the client gets new versions from your server, and only runs ones signed by this project
 - A dashboard for admins, in the client and in the browser
 
 The server can also search, pin messages and store stickers, and a poll can be made through its API. The client can't

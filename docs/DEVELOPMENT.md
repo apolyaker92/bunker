@@ -11,7 +11,10 @@
 | `view.rs`, `view/`, `desk/` | What it looks like, and the dashboard |
 | `net.rs` | The chat server. Knows nothing about the interface |
 | `voice.rs`, `sound.rs`, `denoise.rs` | Calls, the microphone and speakers, the noise filter |
+| `renew.rs` | Getting a new version of itself from the server |
 | `art.rs`, `glyphs.rs`, `video.rs` | Everything drawn by hand, and shared screens |
+
+`crates/update` signs new versions of the client and checks the signatures.
 
 Use `--workspace` when you build or test. Building one crate at a time makes Cargo rebuild the libraries they share.
 
@@ -47,3 +50,13 @@ powershell -ExecutionPolicy Bypass -File deploy/windows/package.ps1
 This needs [NSIS](https://nsis.sourceforge.io) 3 and puts the client's installer, the server as a zip, and their
 checksums in `target/package`. The version comes from `crates/app/Cargo.toml`. If `makensis` is not in the `PATH`,
 say where it is with `-Nsis`.
+
+The version has to be higher each time, or clients don't take it. The installer is signed with the secret key in
+`.bunker/update.key` in your home folder, or wherever `-Key` says. Never put that key in the repository, and keep a
+copy: installed clients trust no other. For a fork, make your own, and build your clients with it:
+
+```powershell
+cargo run -p bunker-update -- new $HOME\.bunker\update.key
+```
+
+It shows the public key, which goes into `crates/update/public.key`.

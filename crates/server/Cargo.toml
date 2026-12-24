@@ -13,6 +13,7 @@ workspace = true
 argon2 = "0.6.0"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23.1"
+bunker-update = { path = "../update" }
 futures-util = "0.3.34"
 jsonwebtoken = { version = "10.3.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 rand = "0.10.3"

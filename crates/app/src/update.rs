@@ -81,6 +81,7 @@ impl App {
                     asking: None,
                     moves: BTreeMap::new(),
                     moved: 0,
+                    renewal: None,
                     turns: HashMap::new(),
                     pictures: HashMap::new(),
                     emojis: vec![],
@@ -236,6 +237,7 @@ impl App {
                     }
                 }
             },
+            Message::Renew(step) => return self.renew(step),
             // Also comes when it is done
             Message::Stop(key) => {
                 if let Some((id, post)) = h.moves.remove(&key).and_then(|m| m.post)
@@ -287,6 +289,7 @@ impl App {
                     self.fetch(Part::Users),
                     self.fetch(Part::Emojis),
                     self.fetch(Part::Channels),
+                    self.look_for_renewal(),
                 ]);
                 // Not in a call says nothing: another window of ours may be in one
                 if self.call.is_some() {

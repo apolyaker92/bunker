@@ -85,6 +85,9 @@ impl App {
             ];
             page = page.push(fill(VIOLET, line.spacing(10).align_y(Center).padding([12, 20])).height(iced::Shrink));
         }
+        if let Some(r) = &h.renewal {
+            page = page.push(self.renewal(r));
+        }
         if let Some(n) = &self.note {
             let line = row![
                 text(n).font(bold()).color(BLACK),

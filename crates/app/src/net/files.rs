@@ -1,6 +1,8 @@
 //! Files on their way to and from the server.
 
 use super::*;
+use crate::renew::Renew;
+use bunker_update::{Offer, Sum};
 
 impl Session {
     /// Puts a GIF from Giphy on the server, so that nobody else has to go to Giphy to see it.
@@ -113,6 +115,56 @@ impl Session {
         drop(file);
         from_elsewhere(&part.0);
         tokio::fs::rename(&part.0, to).await.map_err(full)
+    }
+
+    pub async fn newer(self) -> Answer<Offer> {
+        ask(self.request(Method::GET, "update")).await
+    }
+
+    /// Gets the installer of a new version, and checks that it is the one that was offered.
+    pub fn renew(self, offer: Offer) -> impl Stream<Item = Renew> + Send + 'static {
+        iced::stream::channel(16, async move |mut out: Sender<Renew>| {
+            let got = self.installer(&offer, &mut out).await;
+            let _ = out.send(Renew::Got(got)).await;
+        })
+    }
+
+    async fn installer(&self, offer: &Offer, out: &mut Sender<Renew>) -> Answer<PathBuf> {
+        const GONE: &str = "The new version could not be loaded.";
+        let r = self.request(Method::GET, "update/file").timeout(NO_HURRY);
+        let answer = timeout(STALL, r.send()).await.map_err(|_| GONE)?.map_err(|_| GONE)?;
+        let mut answer = answer.error_for_status().map_err(|_| GONE)?;
+        let full = |_| Fail::from("The new version could not be saved. The disk may be full.");
+        let folder = std::env::temp_dir().join("bunker-update");
+        // From the last time
+        let _ = tokio::fs::remove_dir_all(&folder).await;
+        tokio::fs::create_dir_all(&folder).await.map_err(full)?;
+        let path = folder.join("bunker-setup.exe");
+        let mut file = tokio::fs::File::create_new(&path).await.map_err(full)?;
+        let (mut sum, mut n, mut reported) = (Sum::default(), 0, Instant::now());
+        while let Some(bytes) = timeout(STALL, answer.chunk())
+            .await
+            .map_err(|_| GONE)?
+            .map_err(|_| GONE)?
+        {
+            n += bytes.len() as u64;
+            if n > offer.size {
+                break;
+            }
+            sum.add(&bytes);
+            file.write_all(&bytes).await.map_err(full)?;
+            if reported.elapsed() > REPORT {
+                reported = Instant::now();
+                let _ = out.send(Renew::At(n)).await;
+            }
+        }
+        file.sync_all().await.map_err(full)?;
+        drop(file);
+        if n != offer.size || sum.done() != offer.sha256 {
+            let _ = tokio::fs::remove_dir_all(&folder).await;
+            return Err("The new version arrived damaged, so it was not installed.".into());
+        }
+        Ok(path)
     }
 
     /// `None` if there is no such picture. After an error it may be there the next time.

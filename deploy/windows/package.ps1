@@ -1,5 +1,6 @@
 # Builds the Windows downloads into target\package. Needs NSIS 3: -Nsis says where makensis.exe is.
-param([string]$Nsis = "makensis")
+# -Key is the secret key for updates. Without it the server gets no installer to offer.
+param([string]$Nsis = "makensis", [string]$Key = "$HOME\.bunker\update.key")
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $platform = "x86_64-pc-windows-msvc"
@@ -56,6 +57,12 @@ try {
     Write-Licenses "bunker-server" @{ "The fonts Archivo and Kode Mono" = "$root\crates\app\fonts\OFL.txt" } "$server\LICENSES.txt"
     Copy-Item "$release\bunker-server.exe" $server
     Copy-Item "$PSScriptRoot\server.txt" "$server\README.txt"
+    if (Test-Path $Key) {
+        $updates = New-Item -ItemType Directory "$server\updates"
+        Copy-Item "$out\bunker-setup-$version.exe" "$updates\bunker-setup.exe"
+        & "$release\bunker-update.exe" sign $Key $version "$updates\bunker-setup.exe" "$updates\bunker-setup.json"
+        Stop-OnFailure "Signing"
+    } else { Write-Warning "$Key is not there, so clients get no update from this server" }
     Compress-Archive $server "$out\bunker-server-$version-windows-x64.zip"
 
     Remove-Item $client, $server -Recurse -Force

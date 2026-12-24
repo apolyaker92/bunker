@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/server"]
+members = ["crates/app", "crates/server", "crates/update"]
 
 # Calls, video and drawing are too slow without optimising
 [profile.dev.package."*"]

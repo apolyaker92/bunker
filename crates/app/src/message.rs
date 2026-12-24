@@ -106,6 +106,7 @@ pub enum Message {
     People,
     Desk(desk::Act),
     CloseNote,
+    Renew(Renew),
     Tab(bool),
     Frame,
     Capture,

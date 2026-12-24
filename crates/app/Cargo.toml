@@ -10,6 +10,7 @@ publish = false
 workspace = true
 
 [dependencies]
+bunker-update = { path = "../update" }
 cpal = { version = "0.18", features = ["realtime"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iced = { version = "0.14", features = ["canvas", "advanced", "tokio", "image"] }

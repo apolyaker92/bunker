@@ -1,7 +1,12 @@
 ; The installer of the client. package.ps1 builds it and says what VERSION, FROM and TO are.
 Unicode true
 !include MUI2.nsh
+!include FileFunc.nsh
+!include LogicLib.nsh
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Bunker"
+
+; "1" when the client itself started this. Then it is about to close, and wants to be opened again.
+Var Update
 
 Name "Bunker"
 OutFile "${TO}"
@@ -35,6 +40,12 @@ VIAddVersionKey LegalCopyright "MIT License"
   ClearErrors
   FileOpen $0 "$INSTDIR\bunker.exe" a
   IfErrors 0 free
+  ${If} $Update > 0
+  ${AndIf} $Update < 120
+    IntOp $Update $Update + 1
+    Sleep 250
+    Goto again
+  ${EndIf}
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Bunker is open. Close it, then try again." /SD IDCANCEL IDRETRY again
   SetErrorLevel 1
   Abort
@@ -43,13 +54,43 @@ VIAddVersionKey LegalCopyright "MIT License"
   closed:
 !macroend
 
+Function .onInit
+  StrCpy $Update 0
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    StrCpy $Update 1
+  ${EndIf}
+FunctionEnd
+
+Function .onInstFailed
+  Delete "$INSTDIR\bunker.new"
+  Call OpenAgain
+FunctionEnd
+
+Function .onInstSuccess
+  Call OpenAgain
+FunctionEnd
+
+Function OpenAgain
+  ${If} $Update > 0
+    Exec '"$INSTDIR\bunker.exe"'
+  ${EndIf}
+FunctionEnd
+
 Section
   !insertmacro WAIT_UNTIL_CLOSED
   SetOutPath "$INSTDIR"
-  File "${FROM}\bunker.exe"
+  ; If this fails, the old one still works
+  File "/oname=bunker.new" "${FROM}\bunker.exe"
+  Delete "$INSTDIR\bunker.exe"
+  Rename "$INSTDIR\bunker.new" "$INSTDIR\bunker.exe"
   File "${FROM}\LICENSES.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\Bunker.lnk" "$INSTDIR\bunker.exe"
+  ${If} $Update = 0
+    CreateShortcut "$SMPROGRAMS\Bunker.lnk" "$INSTDIR\bunker.exe"
+  ${EndIf}
   WriteRegStr HKCU "${KEY}" "DisplayName" "Bunker"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\bunker.exe"

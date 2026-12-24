@@ -41,6 +41,12 @@ sudo ufw allow from 192.168.1.0/24 to any port 7882 proto udp
 If another program uses these ports, change the one in `CHAT_ADDR` and add `LIVEKIT_PORT=17880` to that line. Sound and
 video then use 17881 (TCP) and 17882 (UDP).
 
+## New versions of the client
+
+Copy the folder `updates` out of the server's Windows zip, and put it next to `bunker-server`. Installed clients on
+Windows offer the new version the next time they connect, and nothing has to be restarted. They only take installers
+signed by this project, so the folder can't hold your own build.
+
 ## For people on the internet
 
 > Nobody has tried these steps on a public server yet.

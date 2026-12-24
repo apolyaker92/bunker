@@ -33,6 +33,8 @@ pub struct Home {
     pub s: Session,
     pub line: Line,
     pub connected: bool,
+    /// A new version of this program.
+    pub renewal: Option<Renewal>,
     pub users: Vec<User>,
     pub channels: Vec<Channel>,
     pub groups: Vec<Group>,

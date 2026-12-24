@@ -6,7 +6,8 @@ Bunker server
 3. For calls, put livekit-server.exe from https://github.com/livekit/livekit/releases in this folder, then turn
    calls on under Settings in the dashboard.
 
-To update, stop the server and replace bunker-server.exe. To back up, stop the server and copy the folder "data".
+To update, stop the server and replace bunker-server.exe and the folder "updates". The clients of everyone get their
+new version from that folder. To back up, stop the server and copy the folder "data".
 It has everyone's messages and the server's keys in it, so keep the copy private.
 
 If Windows says that it protected your PC, choose "More info", then "Run anyway". The program is not signed.

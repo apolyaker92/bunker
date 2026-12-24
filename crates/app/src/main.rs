@@ -3,6 +3,7 @@
 //! `bunker`                             opens the window
 //! `bunker --server <address> --user <name>`   fills in the sign-in screen
 //! `bunker --shot <view> <png>`         saves a picture of a view (signin, register, chat, dark, desk, call, share)
+//!                                      `update` gets the new version, if the server has one
 //! `bunker --guest <seconds> [share]`   joins the first voice channel without a window, sending a tone;
 //!                                      `share` adds moving test frames
 //!
@@ -24,6 +25,7 @@ mod net;
 mod options;
 mod picture;
 mod prefs;
+mod renew;
 mod sound;
 mod state;
 #[cfg(test)]
@@ -52,6 +54,7 @@ use net::{
 use options::Set;
 use picture::*;
 use prefs::{Hear, Prefs};
+use renew::{Renew, Renewal};
 use sound::Cue;
 use state::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -95,6 +98,8 @@ struct App {
     started: Instant,
     /// The window is the one in use. Pictures only move then.
     focused: bool,
+    /// Our folder, if we were installed.
+    installed: Option<PathBuf>,
     /// `--shot`: the view and the file.
     shot: Option<(String, String)>,
     #[cfg(test)]
@@ -176,6 +181,7 @@ impl App {
             feed: Arc::default(),
             started: Instant::now(),
             focused: true,
+            installed: renew::installed(),
             shot,
             #[cfg(test)]
             cues: vec![],

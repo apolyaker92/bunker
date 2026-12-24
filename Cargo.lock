@@ -685,6 +685,7 @@ name = "bunker"
 version = "0.1.0"
 dependencies = [
  "bunker-server",
+ "bunker-update",
  "chrono",
  "cpal",
  "iced",
@@ -716,6 +717,7 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.23.1",
+ "bunker-update",
  "futures-util",
  "jsonwebtoken",
  "rand 0.10.3",
@@ -729,6 +731,15 @@ dependencies = [
  "tokio-util",
  "tower",
  "win32job",
+]
+
+[[package]]
+name = "bunker-update"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

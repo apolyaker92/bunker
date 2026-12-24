@@ -21,6 +21,8 @@ pub struct Chat {
     pub setup_code: Mutex<Option<String>>,
     pub setting_up: tokio::sync::Mutex<()>,
     pub data_dir: Option<std::path::PathBuf>,
+    /// Where new versions of the client are.
+    pub updates: Option<std::path::PathBuf>,
     pub media_dir: std::path::PathBuf,
     /// Usernames (lowercase) that are owners: permanent admins nobody can demote.
     pub owners: Vec<String>,
@@ -50,6 +52,7 @@ impl Chat {
             setup_code: Mutex::new(None),
             setting_up: Default::default(),
             data_dir: None,
+            updates: None,
             media_dir: std::env::temp_dir().join(format!("chat-media-{suffix}")),
             owners: Vec::new(),
             uploading: Default::default(),

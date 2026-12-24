@@ -31,6 +31,7 @@ mod setup;
 mod stickers;
 #[cfg(test)]
 mod tests;
+mod updates;
 pub mod voice;
 mod ws;
 
@@ -97,6 +98,8 @@ fn build_router(state: Arc<AppState>, config: RouterConfig) -> Router {
         .route("/api/auth/login", post(accounts::login))
         .route("/api/auth/logout", post(accounts::logout))
         .route("/api/auth/password", post(accounts::change_password))
+        .route("/api/update", get(updates::offer))
+        .route("/api/update/file", get(updates::installer))
         .route("/api/auth/me", get(accounts::me))
         .route("/api/users", get(channels::users))
         .route("/api/users/me", patch(accounts::update_me))
@@ -229,6 +232,11 @@ async fn open_chat() -> Result<chat::Chat, Box<dyn std::error::Error>> {
         );
     moderation::apply_owners(&chat).await;
     chat.data_dir = Some(dir);
+    let updates = PathBuf::from("updates");
+    if let Some((offer, _)) = updates::find(&updates).await {
+        println!("clients are offered version {}", offer.version);
+    }
+    chat.updates = Some(updates);
     Ok(chat)
 }
 
@@ -240,7 +248,9 @@ pub async fn serve_in_memory(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut settings = settings::Settings::plain(invite.into());
     settings.voice = voice;
-    let chat = Arc::new(chat::Chat::with(db::open_memory().await?, settings).with_media_dir(files));
+    let mut chat = chat::Chat::with(db::open_memory().await?, settings).with_media_dir(files.clone());
+    chat.updates = Some(files.join("updates"));
+    let chat = Arc::new(chat);
     tokio::spawn(voice::guard(chat.clone()));
     let router = build_router(Arc::new(AppState { chat }), RouterConfig::default());
     Ok(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?)
