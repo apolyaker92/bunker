@@ -8,8 +8,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
@@ -17,6 +19,12 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 pub const PICTURE_BYTES: u64 = 16 << 20;
 /// How long the live connection may be silent. We ask for an answer more often than that.
 const SILENCE: Duration = Duration::from_secs(45);
+/// How long a file on its way may stand still.
+const STALL: Duration = Duration::from_secs(60);
+/// A file may take as long as it needs, as long as it moves.
+const NO_HURRY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How often progress is reported.
+const REPORT: Duration = Duration::from_millis(100);
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -40,6 +48,11 @@ impl From<&str> for Fail {
         Fail { signed_out: false, why: why.into() }
     }
 }
+impl From<String> for Fail {
+    fn from(why: String) -> Self {
+        Fail { signed_out: false, why }
+    }
+}
 
 pub type Answer<T> = Result<T, Fail>;
 
@@ -56,6 +69,8 @@ pub struct User {
     pub online: bool,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub role: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -70,6 +85,12 @@ pub struct Channel {
     pub kind: String,
     #[serde(default)]
     pub dm: bool,
+    /// Only admins write here.
+    #[serde(default)]
+    pub readonly: bool,
+    /// The channel with the pinned messages, which only admins change.
+    #[serde(default)]
+    pub pins: bool,
     #[serde(default)]
     pub peer_id: Option<i64>,
     #[serde(default)]
@@ -122,7 +143,7 @@ pub struct File {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reaction {
-    /// An emoji, or `gif:` or `sticker:` and the id of a picture.
+    /// An emoji, or `gif:` or `stk:` and the id of a picture.
     pub emoji: String,
     pub user_ids: Vec<i64>,
 }
@@ -190,7 +211,7 @@ pub enum Live {
     Purge {},
     Presence { user_id: i64, online: bool },
     Profile { user_id: i64, avatar_at: Option<i64> },
-    UserUpdate { user_id: i64, display_name: Option<String>, disabled: Option<bool> },
+    UserUpdate { user_id: i64, display_name: Option<String>, disabled: Option<bool>, role: Option<String> },
     Voice(Voice),
     VoiceAdmin { action: String, user_id: i64 },
     Channel {},
@@ -208,6 +229,33 @@ pub enum Live {
     Other,
 }
 
+/// A file someone chose to send.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attached {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+}
+
+/// What someone wrote, before it is sent.
+#[derive(Clone, Debug, Default)]
+pub struct Post {
+    pub text: String,
+    pub reply: Option<i64>,
+    pub files: Vec<Attached>,
+}
+
+/// How sending or saving is going.
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// This many bytes are done.
+    Moved(u64),
+    Sent(Msg),
+    /// It did not work, and this part was not sent.
+    Returned(Post, Fail),
+    Saved(Answer<PathBuf>),
+}
+
 #[derive(Clone)]
 pub struct Session {
     base: Arc<str>,
@@ -215,6 +263,8 @@ pub struct Session {
     pub me: i64,
     /// What the community is called.
     pub title: String,
+    /// Bigger files need an admin's approval. 0 means none do.
+    pub approval: u64,
 }
 
 impl std::fmt::Debug for Session {
@@ -273,6 +323,8 @@ pub async fn enter(server: String, user: String, pass: String, invite: Option<St
     struct Health {
         #[serde(default)]
         name: String,
+        #[serde(default, rename = "approvalBytes")]
+        approval: u64,
     }
     #[derive(Deserialize)]
     struct Id {
@@ -291,7 +343,7 @@ pub async fn enter(server: String, user: String, pass: String, invite: Option<St
         None => ("login", json!({ "username": user.trim(), "password": pass })),
     };
     let done: Entered = ask(HTTP.post(format!("{base}/api/auth/{path}")).json(&body)).await?;
-    Ok(Session { base: base.into(), token: done.token.into(), me: done.user.id, title: health.name })
+    Ok(Session { base: base.into(), token: done.token.into(), me: done.user.id, title: health.name, approval: health.approval })
 }
 
 impl Session {
@@ -326,8 +378,117 @@ impl Session {
         let before = before.map_or(String::new(), |id| format!("&before={id}"));
         ask(self.request(Method::GET, &format!("channels/{channel}/messages?limit=50{before}"))).await
     }
-    pub async fn say(self, channel: i64, text: String) -> Answer<Msg> {
-        ask(self.request(Method::POST, &format!("channels/{channel}/messages")).json(&json!({ "content": text }))).await
+    /// Sends a message. The server takes one file with each, so more files become more messages.
+    pub fn say(self, channel: i64, mut post: Post) -> impl Stream<Item = Step> + Send + 'static {
+        iced::stream::channel(16, async move |mut out: Sender<Step>| {
+            let mut before = 0;
+            loop {
+                let id = match post.files.first() {
+                    Some(f) => self.upload(f, before, &mut out).await.map(Some),
+                    None => Ok(None),
+                };
+                let sent = match id {
+                    Ok(id) => {
+                        let body = json!({ "content": post.text, "replyTo": post.reply, "attachmentId": id });
+                        ask(self.request(Method::POST, &format!("channels/{channel}/messages")).json(&body)).await
+                    }
+                    Err(f) => Err(f),
+                };
+                match sent {
+                    Ok(m) => drop(out.send(Step::Sent(m)).await),
+                    Err(f) => return drop(out.send(Step::Returned(post, f)).await),
+                }
+                if !post.files.is_empty() {
+                    before += post.files.remove(0).size;
+                }
+                if post.files.is_empty() {
+                    return;
+                }
+                (post.text, post.reply) = (String::new(), None);
+            }
+        })
+    }
+    /// Sends a file from the disk as it is read, and answers with its id on the server.
+    async fn upload(&self, f: &Attached, before: u64, out: &mut Sender<Step>) -> Answer<String> {
+        #[derive(Deserialize)]
+        struct Stored {
+            id: String,
+        }
+        let unreadable = || Fail::from(format!("Can't read {}.", f.name));
+        let file = tokio::fs::File::open(&f.path).await.map_err(|_| unreadable())?;
+        let (tell, mut told) = tokio::sync::watch::channel((0, true));
+        let parts = iced::futures::stream::unfold((file, tell, 0), async |(mut file, tell, mut n)| {
+            let mut part = vec![0; 64 << 10];
+            let part = match file.read(&mut part).await {
+                Ok(0) => return None,
+                Ok(k) => {
+                    part.truncate(k);
+                    n += k as u64;
+                    Ok(part)
+                }
+                Err(e) => Err(e),
+            };
+            tell.send_replace((n, part.is_ok()));
+            Some((part, (file, tell, n)))
+        });
+        let r = self.request(Method::POST, "media").query(&[("name", &f.name)]).timeout(NO_HURRY);
+        let stored = ask::<Stored>(r.body(reqwest::Body::wrap_stream(parts)));
+        tokio::pin!(stored);
+        let (mut reading, mut reported) = (true, Instant::now());
+        loop {
+            tokio::select! {
+                a = &mut stored => return match a {
+                    Err(_) if !told.borrow().1 => Err(unreadable()),
+                    a => a.map(|s| s.id),
+                },
+                more = told.changed(), if reading => {
+                    reading = more.is_ok();
+                    if reported.elapsed() > REPORT {
+                        reported = Instant::now();
+                        let n = told.borrow().0;
+                        let _ = out.send(Step::Moved(before + n)).await;
+                    }
+                }
+                _ = sleep(STALL) => return Err("The server stopped taking the file.".into()),
+            }
+        }
+    }
+    /// Saves a file from the server. Until all of it is there, it has another name.
+    pub fn save(self, id: String, to: PathBuf) -> impl Stream<Item = Step> + Send + 'static {
+        iced::stream::channel(16, async move |mut out: Sender<Step>| {
+            let done = self.fetch(&id, &to, &mut out).await;
+            let _ = out.send(Step::Saved(done.map(|()| to))).await;
+        })
+    }
+    async fn fetch(&self, id: &str, to: &Path, out: &mut Sender<Step>) -> Answer<()> {
+        const GONE: &str = "The server stopped sending the file.";
+        let mut answer = timeout(STALL, self.request(Method::GET, &format!("media/{id}")).timeout(NO_HURRY).send()).await.map_err(|_| GONE)?.map_err(|_| "Can't reach the server.")?;
+        match answer.status() {
+            s if s.is_success() => {}
+            s if s == 404 => return Err("That file is no longer on the server.".into()),
+            s => return Err(Fail { signed_out: s == 401, why: format!("The server answered \"{s}\".") }),
+        }
+        let full = |_| Fail::from("Can't write the file there. The disk may be full.");
+        let (part, mut file) = Part::beside(to).await.map_err(full)?;
+        let (mut n, mut reported) = (0, Instant::now());
+        while let Some(bytes) = timeout(STALL, answer.chunk()).await.map_err(|_| GONE)?.map_err(|_| GONE)? {
+            file.write_all(&bytes).await.map_err(full)?;
+            n += bytes.len() as u64;
+            if reported.elapsed() > REPORT {
+                reported = Instant::now();
+                let _ = out.send(Step::Moved(n)).await;
+            }
+        }
+        file.sync_all().await.map_err(full)?;
+        drop(file);
+        from_elsewhere(&part.0);
+        tokio::fs::rename(&part.0, to).await.map_err(full)
+    }
+    pub async fn edit(self, message: i64, text: String) -> Answer<()> {
+        ask::<Value>(self.request(Method::PATCH, &format!("messages/{message}")).json(&json!({ "content": text }))).await.map(drop)
+    }
+    pub async fn delete(self, message: i64) -> Answer<()> {
+        ask::<Value>(self.request(Method::DELETE, &format!("messages/{message}"))).await.map(drop)
     }
     pub async fn read(self, channel: i64, message: i64) -> Answer<()> {
         ask::<Value>(self.request(Method::POST, &format!("channels/{channel}/read")).json(&json!({ "messageId": message }))).await.map(drop)
@@ -431,6 +592,66 @@ impl Session {
     }
 }
 
+/// A file that is not complete yet. It is removed if it never gets its real name.
+struct Part(PathBuf);
+
+impl Part {
+    async fn beside(to: &Path) -> std::io::Result<(Self, tokio::fs::File)> {
+        let mut n = 0;
+        loop {
+            let mut name = to.file_name().unwrap_or_default().to_owned();
+            name.push(format!(".{n}.part"));
+            let path = to.with_file_name(name);
+            // Never writes over a file that was already there
+            match tokio::fs::File::create_new(&path).await {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Marks a file as coming from someone else, as browsers do, so that Windows asks before running it.
+fn from_elsewhere(path: &Path) {
+    if cfg!(windows) {
+        let mut mark = path.as_os_str().to_owned();
+        mark.push(":Zone.Identifier");
+        let _ = std::fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+}
+
+/// Looks at files someone wants to send. The second part is what is wrong with the ones left out.
+pub async fn look(paths: Vec<PathBuf>) -> (Vec<Attached>, Option<String>) {
+    let (mut good, mut bad) = (vec![], None);
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match tokio::fs::metadata(&path).await {
+            Ok(m) if m.is_dir() => bad = Some(format!("{name} is a folder. Only files can be sent.")),
+            Ok(m) if m.len() == 0 => bad = Some(format!("{name} is empty.")),
+            Ok(m) => good.push(Attached { path, name, size: m.len() }),
+            Err(_) => bad = Some(format!("Can't read {name}.")),
+        }
+    }
+    (good, bad)
+}
+
+/// A name to suggest for a file from the server. It never leads to another folder.
+pub fn safe_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = last.chars().filter(|c| !c.is_control() && !r#"<>:"|?*"#.contains(*c)).take(120).collect();
+    match name.trim_matches(['.', ' ']) {
+        "" => "file".into(),
+        name => name.into(),
+    }
+}
+
 enum End {
     Dropped,
     SignedOut,
@@ -471,6 +692,13 @@ mod tests {
         }
         for typed in ["", "ftp://x", "file:///c:/x", "http://", "two words", "http://me@evil.example"] {
             assert!(address(typed).is_err(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn suggested_names_stay_in_the_folder() {
+        for (name, safe) in [("a b.txt", "a b.txt"), ("../../x.exe", "x.exe"), ("c:\\win\\y", "y"), ("..", "file"), ("n.txt:hidden", "n.txthidden"), ("日本.png", "日本.png")] {
+            assert_eq!(safe_name(name), safe);
         }
     }
 

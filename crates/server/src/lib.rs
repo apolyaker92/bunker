@@ -233,8 +233,8 @@ async fn open_chat() -> Result<chat::Chat, Box<dyn std::error::Error>> {
 }
 
 /// Answers on `listener` with an empty database that is forgotten afterwards, for tests of the apps.
-pub async fn serve_in_memory(listener: tokio::net::TcpListener, invite: &str, voice: Option<voice::VoiceConfig>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let chat = Arc::new(chat::Chat::new(db::open_memory().await?, invite.into()));
+pub async fn serve_in_memory(listener: tokio::net::TcpListener, invite: &str, voice: Option<voice::VoiceConfig>, files: std::path::PathBuf) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let chat = Arc::new(chat::Chat::new(db::open_memory().await?, invite.into()).with_media_dir(files));
     let router = build_router(Arc::new(AppState { chat, voice }), RouterConfig::default());
     Ok(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?)
 }

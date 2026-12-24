@@ -63,8 +63,18 @@ impl Person {
         iced_test::simulator(self.app.view()).find(what).is_ok()
     }
     fn says(&mut self, text: &str) {
-        self.does(Message::Draft(text.into()));
+        self.writes(text);
         self.does(Message::Send);
+    }
+    /// Replaces what is in the box.
+    fn writes(&mut self, text: &str) {
+        self.does(Message::Write(text_editor::Action::SelectAll));
+        self.does(Message::Write(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text.into())))));
+    }
+    /// The number of the message that says this.
+    fn number(&self, text: &str) -> i64 {
+        let h = self.home();
+        h.logs[&h.now.unwrap()].msgs.values().find(|m| m.content == text).unwrap_or_else(|| panic!("no message says {text:?}")).id
     }
     /// Lets the background work go on until something is true.
     fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
@@ -94,7 +104,12 @@ fn server(voice: Option<chat_server::voice::VoiceConfig>) -> (Rc<Runtime>, Strin
     let rt = Rc::new(Runtime::new().unwrap());
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let at = listener.local_addr().unwrap().to_string();
-    rt.spawn(async move { chat_server::serve_in_memory(listener, INVITE, voice).await.unwrap() });
+    // What people send is removed when the test's thread ends, after the runtime
+    thread_local!(static SENT: std::cell::RefCell<Option<Folder>> = const { std::cell::RefCell::new(None) });
+    let folder = Folder::new(&format!("server-{}", listener.local_addr().unwrap().port()));
+    let files = folder.0.clone();
+    SENT.set(Some(folder));
+    rt.spawn(async move { chat_server::serve_in_memory(listener, INVITE, voice, files).await.unwrap() });
     (rt, at)
 }
 
@@ -108,7 +123,7 @@ fn two_people_talk() {
 
     // Typed into the box as someone would, and shown as typed
     ann.uses(|ui| {
-        ui.click(iced_test::selector::id("draft")).unwrap();
+        ui.click(iced_test::selector::id(WRITE)).unwrap();
         ui.typewrite("é");
     });
     ann.says("  日本 👩‍🚀 <b>hi</b> ");
@@ -176,7 +191,9 @@ fn older_messages_load_on_demand() {
     let now = ann.home().now.unwrap();
     for p in [&ann, &ben, &cat].into_iter().chain(&crowd) {
         for n in 0..10 {
-            rt.block_on(p.home().s.clone().say(now, format!("{n}"))).unwrap();
+            let post = Post { text: format!("{n}"), ..Default::default() };
+            let steps: Vec<_> = rt.block_on(p.home().s.clone().say(now, post).collect());
+            assert!(matches!(steps[..], [Step::Sent(_)]));
         }
     }
     for p in [&mut ann, &mut ben] {
@@ -230,7 +247,243 @@ fn a_message_that_is_refused_comes_back() {
     ann.says(&long);
     ann.until("the refusal", |a| a.note.is_some());
     let now = ann.home().now.unwrap();
-    assert_eq!(ann.home().drafts[&now], long);
+    assert_eq!(ann.home().drafts[&now].text.text().trim_end(), long);
+}
+
+/// A folder of its own for a test, removed at the end.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("chat-app-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self, name: &str, what: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, what).unwrap();
+        path
+    }
+    fn names(&self) -> Vec<String> {
+        let mut all: Vec<_> = std::fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn messages(a: &App) -> Vec<&Msg> {
+    let h = a.home.as_ref().unwrap();
+    h.logs[&h.now.unwrap()].msgs.values().collect()
+}
+
+#[test]
+fn replying_changing_deleting_and_reacting() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    ann.says("Cabin is bokked");
+    ben.until("Ben gets it", |a| texts(a).len() == 1);
+    assert!(!ben.sees("Edit"), "only our own messages can be changed");
+
+    ben.click("Reply");
+    assert!(ben.sees("Replying to ann"));
+    ben.says("Nice\nWho drives?");
+    ann.until("the reply arrives", |a| messages(a).get(1).is_some_and(|m| m.reply_to.as_ref().is_some_and(|q| q.content == "Cabin is bokked")));
+    assert_eq!(ann.texts()[1], "Nice\nWho drives?");
+    assert!(ben.home().drafts.is_empty(), "the next message is not a reply again");
+
+    // A change keeps what was being written
+    ann.writes("half a thought");
+    ann.click("Edit");
+    assert!(ann.sees("Changing your message"));
+    ann.says("Cabin is booked");
+    ben.until("the change arrives", |a| texts(a)[0] == "Cabin is booked");
+    ann.until("the change is over", |a| a.home.as_ref().unwrap().editing.is_none());
+    let now = ann.home().now.unwrap();
+    assert_eq!(ann.home().drafts[&now].text.text().trim_end(), "half a thought");
+
+    ben.click("React");
+    ben.click("🎉");
+    ann.until("the reaction arrives", |a| messages(a)[0].reactions.iter().any(|r| r.emoji == "🎉"));
+    assert!(ben.home().asking.is_none());
+
+    // Deleting asks first. A reply to it that is being written stops being one.
+    ben.does(Message::Reply(ann.number("Cabin is booked")));
+    ann.click("Delete");
+    ann.click("Keep it");
+    assert_eq!(ann.texts().len(), 2);
+    ann.does(Message::Delete(ann.number("Cabin is booked")));
+    ben.until("it is gone", |a| texts(a) == ["Nice\nWho drives?"]);
+    assert!(ben.home().drafts[&now].reply.is_none());
+}
+
+#[test]
+fn the_keys_for_writing() {
+    use iced::keyboard::{Key, Modifiers, key::Named};
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    fn press(p: &mut Person, key: Named, modifiers: Modifiers) {
+        let key = Key::Named(key);
+        p.uses(|ui| {
+            ui.click(iced_test::selector::id(WRITE)).unwrap();
+            ui.simulate([iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })]);
+        });
+    }
+    let writing = |p: &Person| p.home().drafts[&p.home().now.unwrap()].text.text();
+    ann.writes("one");
+    press(&mut ann, Named::Enter, Modifiers::SHIFT);
+    assert!(writing(&ann).contains('\n') && ann.texts().is_empty(), "shift makes a new line");
+    ann.writes("two");
+    press(&mut ann, Named::Enter, Modifiers::empty());
+    ann.until("Enter sends", |a| texts(a) == ["two"]);
+    press(&mut ann, Named::ArrowUp, Modifiers::empty());
+    assert_eq!(ann.home().editing.as_ref().map(|e| e.id), Some(ann.number("two")));
+    press(&mut ann, Named::Escape, Modifiers::empty());
+    assert!(ann.home().editing.is_none());
+    // Emptying a message asks whether to delete it
+    ann.does(Message::EditLast);
+    ann.says("");
+    assert_eq!(ann.home().asking, Some((ann.number("two"), Asking::Delete)));
+}
+
+#[test]
+fn files_arrive_whole() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let dir = Folder::new("files");
+    // Longer than many reads, and different everywhere
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let paths = vec![dir.file("trip plan – é.bin", &big), dir.file("b.txt", b"hello"), dir.file("empty.txt", b""), dir.0.clone()];
+    let now = ann.home().now.unwrap();
+    ann.does(Message::Attach(now, paths));
+    ann.until("two of them can go", |a| a.home.as_ref().unwrap().drafts.get(&now).is_some_and(|d| d.files.len() == 2));
+    assert!(ann.app.note.is_some() && ann.sees("b.txt  5 bytes"));
+    ann.says("Both files");
+    assert!(ann.sees("Sending 2 files  0%"));
+    ben.until("both arrive", |a| messages(a).len() == 2);
+    let got: Vec<_> = messages(&ben.app).iter().map(|m| (m.content.clone(), m.attachment.clone().unwrap())).collect();
+    assert_eq!((got[0].0.as_str(), got[0].1.name.as_deref(), got[0].1.size), ("Both files", Some("trip plan – é.bin"), Some(3_000_000)));
+    assert_eq!((got[1].0.as_str(), got[1].1.name.as_deref()), ("", Some("b.txt")));
+    ann.until("nothing is on its way", |a| a.home.as_ref().unwrap().moves.is_empty());
+
+    let to = Folder::new("saved");
+    let path = to.file("copy.bin", b"replaced, as the person agreed to");
+    to.file("copy.bin.0.part", b"someone else's");
+    ben.does(Message::Save(got[0].1.clone(), Some(path.clone())));
+    ben.until("it is saved", |a| a.note.is_some());
+    assert!(std::fs::read(&path).unwrap() == big, "{:?}", ben.app.note);
+    assert_eq!(to.names(), ["copy.bin", "copy.bin.0.part"]);
+    assert_eq!(std::fs::read(to.0.join("copy.bin.0.part")).unwrap(), b"someone else's");
+    #[cfg(windows)]
+    assert!(std::fs::read_to_string(format!("{}:Zone.Identifier", path.display())).unwrap().contains("ZoneId=3"));
+
+    // A file the server no longer has leaves nothing behind
+    let gone = net::File { id: "0".repeat(32), ..got[0].1.clone() };
+    ben.app.note = None;
+    ben.does(Message::Save(gone, Some(to.0.join("gone.bin"))));
+    ben.until("it says so", |a| a.note.as_deref() == Some("That file is no longer on the server."));
+    assert_eq!(to.names().len(), 2);
+}
+
+#[test]
+fn files_that_do_not_go_come_back() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let dir = Folder::new("back");
+    let now = ann.home().now.unwrap();
+    let path = dir.file("a.txt", b"hello");
+    let attach = |ann: &mut Person| {
+        ann.does(Message::Attach(now, vec![path.clone()]));
+        ann.until("it is attached", |a| a.home.as_ref().unwrap().drafts.get(&now).is_some_and(|d| d.files.len() == 1));
+    };
+    attach(&mut ann);
+    std::fs::remove_file(&path).unwrap();
+    ann.says("Look");
+    ann.writes("and then");
+    ann.until("the refusal", |a| a.note.as_deref() == Some("Can't read a.txt."));
+    let d = &ann.home().drafts[&now];
+    assert_eq!((d.text.text().trim_end(), d.files.len()), ("Look\nand then", 1));
+    assert!(ann.home().moves.is_empty() && ann.texts().is_empty());
+
+    // Stopping it, or signing out, ends the work
+    dir.file("a.txt", &vec![7; 150_000_000]);
+    ann.does(Message::Detach(0));
+    attach(&mut ann);
+    ann.does(Message::Send);
+    assert!(ann.sees("Stop"));
+    ann.until("some of it went", |a| a.home.as_ref().unwrap().moves.values().any(|m| m.done > 0));
+    let key = *ann.home().moves.keys().next().unwrap();
+    ann.does(Message::Stop(key));
+    assert!(ann.home().moves.is_empty());
+    ann.says("after");
+    ann.until("the next message goes", |a| texts(a).contains(&"after"));
+    // Long enough for the rest of the file to go, if it still did
+    let end = Instant::now() + Duration::from_secs(4);
+    ann.until("some time", |_| Instant::now() > end);
+    assert_eq!(ann.texts(), ["after"]);
+}
+
+/// Draws the interface to files, without a window: `CHAT_LOOK=<folder> ICED_TEST_BACKEND=tiny-skia`.
+#[test]
+#[ignore = "makes pictures to look at"]
+fn pictures_of_writing() {
+    let to = PathBuf::from(std::env::var("CHAT_LOOK").expect("CHAT_LOOK is a folder"));
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    ann.until("Ann hears of Ben", |a| a.home.as_ref().unwrap().users.len() == 2);
+    let dir = Folder::new("look");
+    let now = ann.home().now.unwrap();
+    ann.says("Cabin is booked for Friday");
+    ann.until("it is sent", |a| texts(a).len() == 1);
+    ann.does(Message::Reply(ann.number("Cabin is booked for Friday")));
+    ann.does(Message::Attach(now, vec![dir.file("packing-list.txt", &[b'x'; 6200])]));
+    ann.until("it is attached", |a| a.home.as_ref().unwrap().drafts[&now].files.len() == 1);
+    ann.says("Here is what to bring");
+    ben.until("both arrive", |a| texts(a).len() == 2);
+    let first = ben.number("Cabin is booked for Friday");
+    let look = |p: &Person, name: &str, over: Option<&str>| {
+        let settings = iced::Settings {
+            fonts: vec![include_bytes!("../fonts/wide.ttf").into(), include_bytes!("../fonts/text.ttf").into(), include_bytes!("../fonts/text-bold.ttf").into(), include_bytes!("../fonts/mono.ttf").into()],
+            default_font: TEXT,
+            ..Default::default()
+        };
+        let mut ui = iced_test::Simulator::with_size(settings, (1280., 800.), p.app.view());
+        if let Some(what) = over {
+            let at = ui.find(what).unwrap().bounds().center();
+            ui.point_at(at);
+            ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: at })]);
+        }
+        assert!(ui.snapshot(&Theme::Light).unwrap().matches_image(to.join(name)).unwrap(), "remove the old pictures first");
+    };
+    look(&ann, "actions", Some("Cabin is booked for Friday"));
+    ben.does(Message::Ask(Some((first, Asking::React))));
+    look(&ben, "react", None);
+    ben.does(Message::Reply(first));
+    ben.does(Message::Attach(now, vec![dir.file("map.pdf", &[1; 90_000]), dir.file("snow-report.txt", &[1; 900])]));
+    ben.until("they are attached", |a| a.home.as_ref().unwrap().drafts[&now].files.len() == 2);
+    ben.writes("I can drive.\nWho else is coming with me?");
+    look(&ben, "reply", None);
+    ann.does(Message::Ask(Some((first, Asking::Delete))));
+    ann.app.dark = true;
+    let (_, handle) = Task::<Message>::none().abortable();
+    ann.app.home.as_mut().unwrap().moves.insert(9, Move { label: "Sending video.mp4".into(), done: 45, size: 100, _stop: handle });
+    look(&ann, "delete", None);
 }
 
 #[test]

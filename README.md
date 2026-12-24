@@ -66,8 +66,8 @@ it. The client uses `https` for every address that is not on a private network.
 | Accounts with invite codes, profile pictures | Yes | Sign in, sign up, shows pictures |
 | Channels, private servers, direct messages, unread counts | Yes | Yes |
 | Writing, history, live updates | Yes | Yes |
-| Replies, edits, deleting, reactions, polls, stickers | Yes | Shows them; votes and existing reactions can be clicked |
-| Pictures and files | Yes | Shows pictures; no sending or downloading yet |
+| Replies, edits, deleting, reactions, polls, stickers | Yes | Yes; making polls and sending stickers, not yet |
+| Pictures and files | Yes | Yes; asking an admin to approve a very big file, not yet |
 | Calls and screen sharing | Yes | Yes, up to 1080p at 30 frames a second |
 | Camera, sound from a shared screen, choosing devices, volume per person | Yes | Not yet |
 | Search, GIFs, pins, admin tools | Yes | Not yet |

@@ -18,10 +18,11 @@ mod voice;
 use art::{Art, BLACK, BONE, CutButton, MONO, ORANGE, STONE, TEXT, VIOLET, WIDE};
 use chrono::{DateTime, Local, NaiveDate};
 use iced::widget::text::Shaping;
-use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container, image, operation, row, scrollable, space, stack, text, text_input};
-use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, keyboard, window};
-use net::{Answer, Channel, Fail, Group, Line, Live, Msg, Page, Pass, Session, User};
+use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container, hover, image, operation, row, scrollable, space, stack, text, text_editor, text_input};
+use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, event, keyboard, task, window};
+use net::{Answer, Attached, Channel, Fail, Group, Line, Live, Msg, Page, Pass, Post, Session, Step, User};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use video::{Feed, Screen};
@@ -78,9 +79,49 @@ struct Home {
     logs: HashMap<i64, Log>,
     /// The open channel.
     now: Option<i64>,
-    drafts: HashMap<i64, String>,
+    drafts: HashMap<i64, Draft>,
+    /// Shown where nothing has been written yet.
+    blank: text_editor::Content,
+    /// The message being changed. Drafts wait until that is over.
+    editing: Option<Editing>,
+    /// What is open under a message.
+    asking: Option<(i64, Asking)>,
+    /// Files on their way, by a number that is never used twice.
+    moves: BTreeMap<u32, Move>,
+    moved: u32,
     /// Pictures by their address on the server. `None` while one is on its way, or could not be had.
     pictures: HashMap<String, Option<Picture>>,
+}
+
+/// What is being written in a channel.
+#[derive(Default)]
+struct Draft {
+    text: text_editor::Content,
+    reply: Option<i64>,
+    files: Vec<Attached>,
+}
+
+struct Editing {
+    channel: i64,
+    id: i64,
+    text: text_editor::Content,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Asking {
+    /// Which emoji?
+    React,
+    /// Really delete it?
+    Delete,
+}
+
+/// A file being sent or saved.
+struct Move {
+    label: String,
+    done: u64,
+    size: u64,
+    /// Dropping it stops the work.
+    _stop: task::Handle,
 }
 
 /// What we have of one channel's messages.
@@ -130,14 +171,33 @@ enum Message {
     Users(Answer<Vec<User>>),
     Channels(Answer<(Vec<Channel>, Vec<Group>)>),
     History(i64, Option<i64>, Answer<Page>),
-    Sent(i64, String, Answer<Msg>),
+    /// How sending to a channel, or saving, is going.
+    Step(i64, u32, Step),
     Done(Answer<()>),
     Picture(String, Option<Picture>),
     // Chat
     Open(i64),
     Older,
-    Draft(String),
+    Write(text_editor::Action),
     Send,
+    Reply(i64),
+    Edit(i64),
+    /// Changes the last message we sent here.
+    EditLast,
+    Edited(i64, Answer<()>),
+    /// Closes the edit, or else the reply.
+    Never,
+    Ask(Option<(i64, Asking)>),
+    Delete(i64),
+    // Files
+    Browse,
+    Attach(i64, Vec<PathBuf>),
+    Dropped(PathBuf),
+    Looked(i64, (Vec<Attached>, Option<String>)),
+    Detach(usize),
+    SaveAs(net::File),
+    Save(net::File, Option<PathBuf>),
+    Stop(u32),
     React(i64, String, bool),
     Vote(i64, usize, bool),
     Direct(i64),
@@ -165,6 +225,13 @@ enum Message {
 const LOG: &str = "log";
 /// The height of the two bars at the bottom, so that what is above them lines up.
 const BOTTOM: f32 = 72.;
+/// Where messages are written.
+const WRITE: &str = "write";
+/// How many files go at a time. The server takes ten messages in ten seconds.
+const FILES: usize = 10;
+const EMOJI: [&str; 24] = [
+    "👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🎉", "🔥", "👀", "🙏", "👏", "💯", "✅", "❌", "🤔", "😎", "😭", "💀", "🫡", "🤝", "🚀", "👋", "✨",
+];
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -219,6 +286,19 @@ impl App {
     fn ask<T: Send + 'static>(&self, what: impl Future<Output = T> + Send + 'static, answer: impl Fn(T) -> Message + Send + 'static) -> Task<Message> {
         let visit = self.visit;
         Task::perform(what, move |a| Message::For(visit, Box::new(answer(a))))
+    }
+
+    /// Lets files or a message go their way. With a label, it is shown and can be stopped.
+    fn follow(&mut self, channel: i64, label: Option<String>, size: u64, steps: impl iced::futures::Stream<Item = Step> + Send + 'static) -> Task<Message> {
+        let visit = self.visit;
+        let Some(h) = &mut self.home else { return Task::none() };
+        h.moved += 1;
+        let key = h.moved;
+        let work = Task::run(steps, move |s| Message::For(visit, Box::new(Message::Step(channel, key, s))));
+        let Some(label) = label else { return work };
+        let (work, stop) = work.abortable();
+        h.moves.insert(key, Move { label, done: 0, size, _stop: stop.abort_on_drop() });
+        work.chain(Task::done(Message::For(visit, Box::new(Message::Stop(key)))))
     }
 
     /// Hangs up and tells everyone.
@@ -285,6 +365,11 @@ impl App {
                     logs: HashMap::new(),
                     now: None,
                     drafts: HashMap::new(),
+                    blank: Default::default(),
+                    editing: None,
+                    asking: None,
+                    moves: BTreeMap::new(),
+                    moved: 0,
                     pictures: HashMap::new(),
                 });
                 // The rest is asked for once the live connection is up, so nothing falls in between
@@ -358,15 +443,30 @@ impl App {
                 h.logs.entry(id).or_default().loading = false;
                 self.fail(f);
             }
-            Message::Sent(_, _, Ok(m)) => h.put(m),
-            Message::Sent(id, text, Err(f)) => {
-                // Give the text back, unless something new is already being written there
-                let draft = h.drafts.entry(id).or_default();
-                if draft.is_empty() {
-                    *draft = text;
+            Message::Step(id, key, step) => match step {
+                Step::Moved(n) => {
+                    if let Some(m) = h.moves.get_mut(&key) {
+                        m.done = n;
+                    }
                 }
-                self.fail(f);
-            }
+                Step::Sent(m) => {
+                    h.put(m);
+                    return self.pictures();
+                }
+                Step::Returned(post, f) => {
+                    h.moves.remove(&key);
+                    h.give_back(id, post);
+                    self.fail(f);
+                }
+                Step::Saved(answer) => {
+                    h.moves.remove(&key);
+                    match answer {
+                        Ok(path) => self.note = Some(format!("Saved as {}", path.display())),
+                        Err(f) => self.fail(f),
+                    }
+                }
+            },
+            Message::Stop(key) => drop(h.moves.remove(&key)),
             Message::Picture(path, p) => {
                 h.pictures.insert(path, p);
             }
@@ -387,23 +487,129 @@ impl App {
                 let s = h.s.clone();
                 return self.ask(s.history(id, first), move |a| Message::History(id, first, a));
             }
-            Message::Draft(text) => {
-                if let Some(id) = h.now {
-                    h.drafts.insert(id, text);
-                }
+            Message::Write(action) => {
+                let Some(id) = h.now else { return Task::none() };
+                let text = match &mut h.editing {
+                    Some(e) if e.channel == id => &mut e.text,
+                    _ => &mut h.drafts.entry(id).or_default().text,
+                };
+                text.perform(action);
             }
             Message::Send => {
                 let Some(id) = h.now else { return Task::none() };
-                let text = h.drafts.get(&id).map_or("", |d| d.trim()).to_owned();
-                if text.is_empty() {
+                if let Some(e) = h.editing.as_ref().filter(|e| e.channel == id) {
+                    let (id, text) = (e.id, written(&e.text));
+                    let old = h.logs.get(&e.channel).and_then(|l| l.msgs.get(&id));
+                    if old.is_none_or(|m| m.content == text) {
+                        h.editing = None;
+                    } else if text.is_empty() && old.is_some_and(|m| m.attachment.is_none()) {
+                        h.editing = None;
+                        h.asking = Some((id, Asking::Delete));
+                    } else {
+                        let s = h.s.clone();
+                        return self.ask(s.edit(id, text), move |a| Message::Edited(id, a));
+                    }
                     return Task::none();
                 }
-                h.drafts.remove(&id);
-                let s = h.s.clone();
+                let Some(d) = h.drafts.get(&id) else { return Task::none() };
+                let text = written(&d.text);
+                if text.is_empty() && d.files.is_empty() {
+                    return Task::none();
+                }
+                let d = h.drafts.remove(&id).unwrap_or_default();
+                let label = match d.files.as_slice() {
+                    [] => None,
+                    [f] => Some(format!("Sending {}", f.name)),
+                    many => Some(format!("Sending {} files", many.len())),
+                };
+                let size = d.files.iter().map(|f| f.size).sum();
+                let steps = h.s.clone().say(id, Post { text, reply: d.reply, files: d.files });
                 let snap = operation::snap_to(LOG, scrollable::RelativeOffset::START);
-                return Task::batch([snap, self.ask(s.say(id, text.clone()), move |a| Message::Sent(id, text.clone(), a))]);
+                return Task::batch([snap, self.follow(id, label, size, steps)]);
+            }
+            Message::Reply(id) => {
+                let Some(now) = h.now else { return Task::none() };
+                (h.editing, h.asking) = (None, None);
+                h.drafts.entry(now).or_default().reply = Some(id);
+                return operation::focus(WRITE);
+            }
+            Message::EditLast => {
+                let me = h.s.me;
+                let last = h.now.and_then(|id| h.logs.get(&id)).and_then(|l| l.msgs.values().rev().find(|m| m.author.id == me && editable(m)));
+                if let Some(id) = last.map(|m| m.id) {
+                    return self.update(Message::Edit(id));
+                }
+            }
+            Message::Edit(id) => {
+                let Some(now) = h.now else { return Task::none() };
+                let Some(m) = h.msg(now, id) else { return Task::none() };
+                let mut text = text_editor::Content::with_text(&m.content);
+                text.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                (h.editing, h.asking) = (Some(Editing { channel: now, id, text }), None);
+                return operation::focus(WRITE);
+            }
+            Message::Edited(id, Ok(())) => {
+                h.editing.take_if(|e| e.id == id);
+            }
+            Message::Never => {
+                if let Some(now) = h.now
+                    && h.editing.take_if(|e| e.channel == now).is_none()
+                    && let Some(d) = h.drafts.get_mut(&now)
+                {
+                    d.reply = None;
+                }
+            }
+            Message::Ask(what) => h.asking = what,
+            Message::Delete(id) => {
+                h.asking = None;
+                let s = h.s.clone();
+                return self.ask(s.delete(id), Message::Done);
+            }
+            Message::Browse => {
+                let Some(id) = h.now else { return Task::none() };
+                return self.ask(rfd::AsyncFileDialog::new().pick_files(), move |all| {
+                    Message::Attach(id, all.unwrap_or_default().iter().map(|f| f.path().to_owned()).collect())
+                });
+            }
+            Message::Dropped(path) => {
+                if let Some(id) = h.now.filter(|id| self.view == View::Chat && h.channel(*id).is_some_and(|c| h.may_write(c))) {
+                    return self.update(Message::Attach(id, vec![path]));
+                }
+            }
+            Message::Attach(id, paths) => return self.ask(net::look(paths), move |found| Message::Looked(id, found)),
+            Message::Looked(id, (mut files, mut wrong)) => {
+                let most = h.s.approval;
+                if most > 0 && !h.admin() && files.iter().any(|f| f.size > most) {
+                    files.retain(|f| f.size <= most);
+                    wrong = Some(format!("Files over {} need an admin's approval here, and this app can't ask for that yet.", size(most)));
+                }
+                let all = &mut h.drafts.entry(id).or_default().files;
+                all.extend(files);
+                if all.len() > FILES {
+                    all.truncate(FILES);
+                    wrong = Some(format!("You can send up to {FILES} files at a time."));
+                }
+                if wrong.is_some() {
+                    self.note = wrong;
+                }
+                return operation::focus(WRITE);
+            }
+            Message::Detach(i) => {
+                if let Some(d) = h.now.and_then(|id| h.drafts.get_mut(&id)).filter(|d| i < d.files.len()) {
+                    d.files.remove(i);
+                }
+            }
+            Message::SaveAs(file) => {
+                let name = net::safe_name(file.name.as_deref().unwrap_or_default());
+                return self.ask(rfd::AsyncFileDialog::new().set_file_name(name).save_file(), move |to| Message::Save(file.clone(), to.map(|f| f.path().to_owned())));
+            }
+            Message::Save(file, Some(to)) => {
+                let label = format!("Saving {}", file.name.as_deref().unwrap_or("file"));
+                let steps = h.s.clone().save(file.id, to);
+                return self.follow(0, Some(label), file.size.unwrap_or(0), steps);
             }
             Message::React(id, emoji, on) => {
+                h.asking = None;
                 let s = h.s.clone();
                 return self.ask(s.react(id, emoji, on), Message::Done);
             }
@@ -422,7 +628,7 @@ impl App {
                 }
                 return self.update(Message::Open(id));
             }
-            Message::Users(Err(f)) | Message::Channels(Err(f)) | Message::Directed(Err(f)) | Message::Done(Err(f)) => self.fail(f),
+            Message::Users(Err(f)) | Message::Channels(Err(f)) | Message::Directed(Err(f)) | Message::Done(Err(f)) | Message::Edited(_, Err(f)) => self.fail(f),
             _ => {}
         }
         Task::none()
@@ -468,6 +674,11 @@ impl App {
                 if let Some(log) = h.logs.get_mut(&channel_id) {
                     log.msgs.remove(&id);
                 }
+                h.editing.take_if(|e| e.id == id);
+                h.asking.take_if(|a| a.0 == id);
+                if let Some(d) = h.drafts.get_mut(&channel_id) {
+                    d.reply.take_if(|r| *r == id);
+                }
             }
             Live::Reaction { channel_id, message_id, user_id, emoji, on } => {
                 if let Some(m) = h.msg(channel_id, message_id) {
@@ -506,10 +717,11 @@ impl App {
                 }
                 return self.pictures();
             }
-            Live::UserUpdate { user_id, display_name, disabled } => {
+            Live::UserUpdate { user_id, display_name, disabled, role } => {
                 if let Some(u) = h.users.iter_mut().find(|u| u.id == user_id) {
                     u.display_name = display_name.unwrap_or(std::mem::take(&mut u.display_name));
                     u.disabled = disabled.unwrap_or(u.disabled);
+                    u.role = role.unwrap_or(std::mem::take(&mut u.role));
                 }
             }
             Live::Voice(v) => match v.channel_id {
@@ -713,9 +925,13 @@ impl App {
             keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Tab), modifiers, .. } => Some(Message::Tab(modifiers.shift())),
             _ => None,
         });
+        let dropped = event::listen_with(|e, _, _| match e {
+            iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Dropped(path)),
+            _ => None,
+        });
         // Redraw every frame only while video is on screen
         let video = self.view == View::Call && self.call.as_ref().is_some_and(|c| c.showing.is_some());
-        Subscription::batch([keys, if video { window::frames().map(|_| Message::Frame) } else { Subscription::none() }])
+        Subscription::batch([keys, dropped, if video { window::frames().map(|_| Message::Frame) } else { Subscription::none() }])
     }
 
     // What it looks like
@@ -847,7 +1063,7 @@ impl App {
                 let name = wide(day_name(at.date_naive(), today).to_uppercase(), 20., self.ink());
                 list = list.push(column![name, rule(Fill, iced::Length::Fixed(2.))].spacing(8));
             }
-            list = list.push(self.message(h, m, at));
+            list = list.push(self.message(h, c, m, at));
         }
         // Measured from the bottom: new messages show at once, and older ones on top don't move the rest
         let log = scrollable(list).anchor_bottom().id(LOG).width(Fill).height(Fill);
@@ -868,26 +1084,88 @@ impl App {
             middle = middle.push(rule(iced::Length::Fixed(2.), Fill)).push(scrollable(both).width(230).height(Fill));
         }
         let name = h.name(c);
-        let write = row![
-            text_input(&format!("Write to {name}"), h.drafts.get(&c.id).map_or("", String::as_str))
-                .on_input(Message::Draft)
-                .on_submit(Message::Send)
-                .id("draft")
-                .size(18)
-                .padding([10, 0])
-                .style(field),
-            cut_button("Send", 90., ORANGE, Message::Send),
-        ]
-        .spacing(16)
-        .align_y(Center)
-        .height(BOTTOM)
-        .padding(iced::Padding { top: 0., right: 14., bottom: 0., left: 28. });
+        let write = self.write(h, c);
         let topic = container(text(&c.topic).size(15).color(self.faint()).shaping(Shaping::Advanced).wrapping(text::Wrapping::None)).width(Fill).clip(true);
         let head = row![wide(name.to_uppercase(), 20., self.ink()).wrapping(text::Wrapping::None), topic].spacing(16).align_y(Center).height(50).padding([0, 28]);
         column![fill(self.paper(), column![head, rule(Fill, iced::Length::Fixed(2.)), middle]), write].into()
     }
 
-    fn message<'a>(&'a self, h: &'a Home, m: &'a Msg, at: DateTime<Local>) -> Element<'a, Message> {
+    /// Where messages are written, and what is about to go or on its way.
+    fn write<'a>(&'a self, h: &'a Home, c: &'a Channel) -> Element<'a, Message> {
+        let strip = |what: Element<'a, Message>, button: &'static str, press| {
+            let line = row![container(what).width(Fill).clip(true), plain(mono(button, 14., BONE)).padding([4, 0]).on_press(press)];
+            Element::from(container(line.spacing(16).align_y(Center)).padding([5, 28]))
+        };
+        let words = |s: String| Element::from(text(s).size(15).color(STONE).shaping(Shaping::Advanced).wrapping(text::Wrapping::None));
+        let mut all = column![];
+        for (key, m) in &h.moves {
+            let part = if m.size > 0 { (m.done as f32 / m.size as f32).min(1.) } else { 0. };
+            all = all.push(strip(words(format!("{}  {:.0}%", m.label, part * 100.)), "Stop", Message::Stop(*key)));
+            let share = (part * 1000.) as u16;
+            let line = |c: Color, k: u16| (k > 0).then(|| container(space()).width(iced::Length::FillPortion(k)).height(2).style(move |_| container::background(c)));
+            all = all.push(row![line(ORANGE, share), line(Color::from_rgb8(0x33, 0x32, 0x2e), 1000 - share)].padding([0, 28]));
+        }
+        if !h.may_write(c) {
+            let line = container(text("Only admins write here.").size(17).color(STONE)).height(BOTTOM).align_y(Center).padding([0, 28]);
+            return all.push(line).into();
+        }
+        let editing = h.editing.as_ref().filter(|e| e.channel == c.id);
+        let draft = h.drafts.get(&c.id);
+        if editing.is_some() {
+            all = all.push(strip(words("Changing your message".into()), "Cancel", Message::Never));
+        } else if let Some(id) = draft.and_then(|d| d.reply) {
+            let to = h.logs.get(&c.id).and_then(|l| l.msgs.get(&id));
+            let name = to.map_or("a message", |m| &h.user(m.author.id).unwrap_or(&m.author).display_name);
+            all = all.push(strip(words(format!("Replying to {name}")), "Cancel", Message::Never));
+        }
+        for (i, f) in draft.iter().flat_map(|d| &d.files).enumerate() {
+            all = all.push(strip(words(format!("{}  {}", f.name, size(f.size))), "Remove", Message::Detach(i)));
+        }
+        let content = editing.map(|e| &e.text).or(draft.map(|d| &d.text)).unwrap_or(&h.blank);
+        let (empty, busy) = (content.is_empty(), editing.is_some() || draft.is_some_and(|d| d.reply.is_some()));
+        let input = text_editor(content)
+            .placeholder(format!("Write to {}", h.name(c)))
+            .on_action(Message::Write)
+            .key_binding(move |k| {
+                use keyboard::{Key, key::Named};
+                use text_editor::{Binding, Status};
+                if !matches!(k.status, Status::Focused { .. }) {
+                    return None;
+                }
+                match k.key.as_ref() {
+                    Key::Named(Named::Enter) if !k.modifiers.shift() => Some(Binding::Custom(Message::Send)),
+                    Key::Named(Named::Escape) if busy => Some(Binding::Custom(Message::Never)),
+                    Key::Named(Named::ArrowUp) if empty && !busy => Some(Binding::Custom(Message::EditLast)),
+                    _ => Binding::from_key_press(k),
+                }
+            })
+            .id(WRITE)
+            .size(18)
+            .padding([10, 0])
+            .max_height(220)
+            .style(|_, _| text_editor::Style { background: Color::TRANSPARENT.into(), border: Default::default(), placeholder: STONE, value: BONE, selection: VIOLET });
+        let send = cut_button(if editing.is_some() { "Save" } else { "Send" }, 90., ORANGE, Message::Send);
+        let attach = editing.is_none().then(|| plain(mono("Attach", 14., BONE)).padding([12, 0]).on_press(Message::Browse));
+        let line = row![input, attach, send].spacing(20).align_y(Center).padding(iced::Padding { top: 14., right: 14., bottom: 14., left: 28. });
+        all.push(line).into()
+    }
+
+    /// What can be done with a message, shown when the mouse is over it.
+    fn actions<'a>(&'a self, h: &'a Home, c: &'a Channel, m: &'a Msg) -> Element<'a, Message> {
+        let mine = m.author.id == h.s.me;
+        let touch = !c.pins || h.admin();
+        let all = [
+            ("React", touch.then_some(Message::Ask(Some((m.id, Asking::React))))),
+            ("Reply", h.may_write(c).then_some(Message::Reply(m.id))),
+            ("Edit", (mine && touch && editable(m)).then_some(Message::Edit(m.id))),
+            ("Save", m.attachment.clone().map(Message::SaveAs)),
+            ("Delete", ((mine && touch) || h.admin()).then_some(Message::Ask(Some((m.id, Asking::Delete))))),
+        ];
+        let all = all.into_iter().filter_map(|(s, m)| Some(plain(mono(s, 14., BONE)).padding([6, 10]).on_press(m?).into()));
+        container(container(Row::with_children(all)).style(|_| container::background(BLACK).border(iced::border::width(1).color(STONE)))).align_right(Fill).into()
+    }
+
+    fn message<'a>(&'a self, h: &'a Home, c: &'a Channel, m: &'a Msg, at: DateTime<Local>) -> Element<'a, Message> {
         // The list of people has the newest name and picture
         let who = h.user(m.author.id).unwrap_or(&m.author);
         let time = format!("{}{}", at.format("%-I:%M %p"), if m.edited_at.is_some() { ", edited" } else { "" });
@@ -916,7 +1194,8 @@ impl App {
             });
         } else if let Some(f) = &m.attachment {
             let name = f.name.as_deref().unwrap_or("File");
-            body = body.push(text(format!("{name}  {}", size(f.size.unwrap_or(0)))).font(bold()).color(self.ink()).shaping(Shaping::Advanced));
+            let line = row![text(format!("{name}  {}", size(f.size.unwrap_or(0)))).font(bold()).color(self.ink()).shaping(Shaping::Advanced), mono("Save", 14., self.faint())];
+            body = body.push(plain(line.spacing(14).align_y(Center)).padding(0).on_press(Message::SaveAs(f.clone())));
         }
         let mine = |users: &[i64]| users.contains(&h.s.me);
         let chip = |label: Element<'a, Message>, users: &[i64], m| {
@@ -941,7 +1220,23 @@ impl App {
             });
             body = body.push(Row::with_children(all).spacing(6).wrap());
         }
-        row![h.face(who, 44.), body.max_width(760)].spacing(16).into()
+        match h.asking.filter(|a| a.0 == m.id) {
+            Some((_, Asking::React)) => {
+                let all = EMOJI.iter().map(|e| plain(text(*e).size(20).shaping(Shaping::Advanced)).padding([4, 6]).on_press(Message::React(m.id, e.to_string(), true)).into());
+                let close = plain(mono("Close", 14., self.faint())).padding([8, 6]).on_press(Message::Ask(None));
+                body = body.push(Row::with_children(all).push(close).wrap());
+            }
+            Some((_, Asking::Delete)) => {
+                let line = row![
+                    text("Delete this message for everyone?").font(bold()).color(self.ink()),
+                    cut_button("Delete it", 120., ORANGE, Message::Delete(m.id)),
+                    plain(mono("Keep it", 14., self.ink())).padding([12, 0]).on_press(Message::Ask(None)),
+                ];
+                body = body.push(line.spacing(16).align_y(Center));
+            }
+            None => {}
+        }
+        hover(row![h.face(who, 44.), body.max_width(760)].spacing(16).width(Fill), self.actions(h, c, m))
     }
 
     fn call<'a>(&'a self, h: &'a Home, call: &'a Call) -> Element<'a, Message> {
@@ -1020,6 +1315,22 @@ impl Home {
     fn name<'a>(&'a self, c: &'a Channel) -> &'a str {
         c.peer_id.filter(|_| c.dm).and_then(|id| self.user(id)).map_or(&c.name, |u| &u.display_name)
     }
+    fn admin(&self) -> bool {
+        self.user(self.s.me).is_some_and(|u| u.role == "admin")
+    }
+    fn may_write(&self, c: &Channel) -> bool {
+        !c.readonly || self.admin()
+    }
+    /// Puts back what could not be sent, before anything written since.
+    fn give_back(&mut self, channel: i64, post: Post) {
+        let d = self.drafts.entry(channel).or_default();
+        let since = d.text.text();
+        let text = if d.text.is_empty() { post.text } else { format!("{}\n{since}", post.text).trim_start().to_owned() };
+        d.text = text_editor::Content::with_text(&text);
+        d.text.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        d.reply = d.reply.or(post.reply);
+        d.files.splice(0..0, post.files);
+    }
     fn msg(&mut self, channel: i64, id: i64) -> Option<&mut Msg> {
         self.logs.get_mut(&channel)?.msgs.get_mut(&id)
     }
@@ -1050,7 +1361,7 @@ fn shown_picture(m: &Msg) -> Option<String> {
     sticker.or(file.map(|f| &f.id)).map(|id| format!("media/{id}"))
 }
 fn reaction_picture(emoji: &str) -> Option<String> {
-    emoji.strip_prefix("gif:").or(emoji.strip_prefix("sticker:")).map(|id| format!("media/{id}"))
+    emoji.strip_prefix("gif:").or(emoji.strip_prefix("stk:")).map(|id| format!("media/{id}"))
 }
 
 /// Unpacks a picture and shrinks it to what is ever shown. A moving one shows its first frame.
@@ -1075,6 +1386,14 @@ fn decode(bytes: &[u8]) -> Option<Picture> {
 
 // Words
 
+/// What was written, as the server takes it.
+fn written(c: &text_editor::Content) -> String {
+    let all = c.text().replace("\r\n", "\n").replace('\r', "\n");
+    all.trim().chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+fn editable(m: &Msg) -> bool {
+    m.poll.is_none() && m.sticker.is_none()
+}
 fn when(ms: i64) -> DateTime<Local> {
     DateTime::from_timestamp_millis(ms).unwrap_or_default().with_timezone(&Local)
 }
