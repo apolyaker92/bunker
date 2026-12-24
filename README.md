@@ -22,7 +22,11 @@ do those yet, and has no camera. The client has only been tried on Windows, the 
 
 ## Start a server
 
-You need [Rust](https://rustup.rs) 1.92 or newer. The client also needs `protoc` from
+On Windows, take `bunker-server` and `bunker-setup` from the
+[releases](https://github.com/apolyaker92/bunker/releases). The first is the server, with a short README, and the
+second installs the client. They are not signed, so Windows warns about them: choose "More info", then "Run anyway".
+
+To build them yourself you need [Rust](https://rustup.rs) 1.92 or newer. The client also needs `protoc` from
 [Protocol Buffers](https://protobuf.dev/installation/), and on Ubuntu or Debian the server needs `build-essential`.
 
 ```powershell
@@ -31,7 +35,7 @@ cargo run --release -p bunker-server
 
 The setup page opens in your browser. The account you make there owns the server.
 
-1. Start the client with `cargo run --release -p bunker` and sign in to `localhost:3001`.
+1. Start the client, or build it with `cargo run --release -p bunker`, and sign in to `localhost:3001`.
 2. Open **Dashboard**, then **Settings**, and check that "Let other computers connect" is on.
 3. For calls, turn them on there, and put the `livekit-server` program from
    [LiveKit](https://github.com/livekit/livekit/releases) in the folder it shows.

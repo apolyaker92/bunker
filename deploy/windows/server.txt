@@ -1,0 +1,12 @@
+Bunker server
+
+1. Extract this whole folder to where the server should stay. Everything it stores goes in "data" next to it.
+2. Start bunker-server.exe. The setup page opens in your browser, and the account you make there owns the server.
+   Windows may ask about network access: allow it on private networks, or nobody else can connect.
+3. For calls, put livekit-server.exe from https://github.com/livekit/livekit/releases in this folder, then turn
+   calls on under Settings in the dashboard.
+
+To update, stop the server and replace bunker-server.exe. To back up, stop the server and copy the folder "data".
+It has everyone's messages and the server's keys in it, so keep the copy private.
+
+If Windows says that it protected your PC, choose "More info", then "Run anyway". The program is not signed.

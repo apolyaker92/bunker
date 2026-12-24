@@ -37,3 +37,13 @@ The other ignored tests ask Giphy for a GIF, or draw the interface to files. For
 
 `bunker --shot <view> <file>` saves a picture of a view, and `bunker --guest <seconds> share` joins a call as somebody
 to talk to. The top of `main.rs` explains both.
+
+## Windows downloads
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deploy/windows/package.ps1
+```
+
+This needs [NSIS](https://nsis.sourceforge.io) 3 and puts the client's installer, the server as a zip, and their
+checksums in `target/package`. The version comes from `crates/app/Cargo.toml`. If `makensis` is not in the `PATH`,
+say where it is with `-Nsis`.

@@ -9,6 +9,9 @@
 //! `--silent` sends a tone instead of the microphone and plays nothing. `--shot` and `--guest` always do that.
 //! With `CHAT_PASSWORD` in the environment, the sign-in is done by itself. That is for tests.
 
+// Otherwise Windows opens a console next to it
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod art;
 mod denoise;
 mod desk;
