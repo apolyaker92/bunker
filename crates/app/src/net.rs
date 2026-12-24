@@ -1,6 +1,7 @@
 //! Talking to the chat server: signing in, asking for things, and the live connection that brings news.
 //! It knows nothing about the interface.
 
+use crate::keep::Key;
 use iced::futures::channel::mpsc::{Sender, UnboundedSender, unbounded};
 use iced::futures::{SinkExt, Stream, StreamExt};
 use reqwest::{Method, RequestBuilder, Url};
@@ -373,27 +374,45 @@ async fn ask<T: DeserializeOwned>(r: RequestBuilder) -> Answer<T> {
     Err(Fail { signed_out: status == 401, why })
 }
 
+#[derive(Deserialize)]
+struct Health {
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "approvalBytes")]
+    approval: u64,
+}
+
+/// Asked first, so that a wrong address never sees the password or the key.
+async fn health(base: &str) -> Answer<Health> {
+    ask(HTTP.get(format!("{base}/health"))).await.map_err(|f| if f.why.starts_with("Can't") { f } else { "There is no chat server at that address.".into() })
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: i64,
+}
+
+/// Goes on with a session from before. `signed_out` in the answer means that it is over.
+pub async fn resume(key: Key) -> Answer<Session> {
+    #[derive(Deserialize)]
+    struct Me {
+        user: Id,
+    }
+    let health = health(&key.server).await?;
+    let mut s = Session { base: key.server, token: key.token, me: 0, title: health.name, approval: health.approval };
+    s.me = ask::<Me>(s.request(Method::GET, "auth/me")).await?.user.id;
+    Ok(s)
+}
+
 /// Signs in, or makes an account first when there is an invite code.
 pub async fn enter(server: String, user: String, pass: String, invite: Option<String>) -> Answer<Session> {
-    #[derive(Deserialize)]
-    struct Health {
-        #[serde(default)]
-        name: String,
-        #[serde(default, rename = "approvalBytes")]
-        approval: u64,
-    }
-    #[derive(Deserialize)]
-    struct Id {
-        id: i64,
-    }
     #[derive(Deserialize)]
     struct Entered {
         token: String,
         user: Id,
     }
     let base = address(&server)?;
-    // Asked first, so that a wrong address never sees the password
-    let health: Health = ask(HTTP.get(format!("{base}/health"))).await.map_err(|f| if f.why.starts_with("Can't") { f } else { "There is no chat server at that address.".into() })?;
+    let health = health(&base).await?;
     let (path, body) = match invite {
         Some(code) => ("register", json!({ "username": user.trim(), "password": pass, "inviteCode": code.trim() })),
         None => ("login", json!({ "username": user.trim(), "password": pass })),
@@ -409,6 +428,10 @@ struct Stored {
 }
 
 impl Session {
+    pub fn key(&self) -> Key {
+        Key { server: self.base.clone(), token: self.token.clone() }
+    }
+
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
         HTTP.request(method, format!("{}/api/{path}", self.base)).bearer_auth(&self.token)
     }

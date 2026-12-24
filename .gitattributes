@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.png binary
 *.ttf binary
+*.onnx binary
+*.wav binary

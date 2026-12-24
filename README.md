@@ -82,6 +82,9 @@ then shows that setting as fixed.
 | Replies, edits, deleting, reactions, polls, stickers | Yes | Yes; making polls and sending stickers, not yet |
 | Pictures and files | Yes | Yes; asking an admin to approve a very big file, not yet |
 | Calls and screen sharing | Yes | Yes, up to 1080p at 30 frames a second |
+| Noise filter for the microphone ([DPDFNet](crates/app/dpdfnet/README.md)) | Not needed | Yes, with a switch in calls |
+| Staying signed in, for 30 days at a time (the key is in the system's password store) | Yes | Yes |
+| Sounds for calls, new messages and the start, made for Bunker | Not needed | Yes |
 | Camera, sound from a shared screen, choosing devices, volume per person | Yes | Not yet |
 | Custom emoji and GIFs, with search | Yes | Yes |
 | Setup and an admin dashboard | Yes, in the browser | The dashboard |
@@ -93,7 +96,7 @@ The client has only been built and tried on Windows, the server on Windows and U
 
 - `crates/server` is the server. `src/lib.rs` lists every route.
 - `crates/app` is the client, made with [iced](https://iced.rs). `net.rs` talks to the server, `voice.rs` has calls
-  and screen capture, `video.rs` the video surface, `art.rs` and `glyphs.rs` everything that is drawn, and `main.rs`
+  and screen capture, `sound.rs` the microphone and speakers, `denoise.rs` the noise filter, `video.rs` the video surface, `art.rs` and `glyphs.rs` everything that is drawn, and `main.rs`
   the app itself.
 - `cargo test --workspace` needs nothing else running. The client's tests start a real server and use the real
   interface.

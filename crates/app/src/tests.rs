@@ -694,13 +694,33 @@ fn call_controls_work_by_clicking() {
     assert!(a.sees("BEN, TALKING"));
     a.click("Mute");
     assert!(a.app.muted);
+    a.click("Noise filter on");
+    assert!(!a.app.prefs.noise_filter && a.sees("Noise filter off"));
     a.does(Message::Sources(vec![("Whole screen".into(), Pick::Test)]));
     a.click("Whole screen");
     assert!(a.app.call.as_ref().unwrap().picking.is_none());
     a.does(Message::Voice(a.app.calls, Event::Sharing(true)));
     assert!(a.sees("Stop sharing"));
     let old = a.app.calls;
+    // Someone else comes, loses the connection for a moment with us, and goes
+    let who = |name: &str| voice::Person { id: name.into(), name: name.into(), me: name == "Ann", talking: false, muted: false };
+    for e in [
+        Event::People(vec![who("Ann"), who("Ben"), who("Cleo")]),
+        Event::Reconnecting,
+        Event::People(vec![who("Ann")]),
+        Event::People(vec![who("Ann"), who("Ben"), who("Cleo")]),
+        Event::Joined,
+        Event::People(vec![who("Ben"), who("Ann")]),
+    ] {
+        a.does(Message::Voice(old, e));
+    }
     a.click("Leave");
+    assert_eq!(a.app.cues, [Cue::Join, Cue::Mute, Cue::SomeoneJoins, Cue::SomeoneLeaves, Cue::Leave]);
+    // Giving up before it connected is silent
+    let room = a.home().channels.iter().find(|c| c.kind == "voice").unwrap().id;
+    let _ = a.app.update(Message::Join(room));
+    let _ = a.app.update(Message::Leave);
+    assert_eq!(a.app.cues.len(), 5);
     assert!(a.app.call.is_none() && !a.app.muted && a.app.view == View::Chat);
     // Late news from it changes nothing
     a.does(Message::Voice(old, Event::Ended(Some("old".into()))));
@@ -981,4 +1001,98 @@ fn pictures_of_our_own_picture() {
     ann.until("it is saved", |a| a.home.as_ref().unwrap().own.is_none());
     ann.does(Message::Own);
     look(&to, "face-set", &ann.app, 800.);
+}
+
+#[test]
+#[ignore = "makes pictures to look at"]
+fn pictures_of_a_call() {
+    let to = PathBuf::from(std::env::var("CHAT_LOOK").expect("CHAT_LOOK is a folder"));
+    let (rt, at) = server(None);
+    let mut ann = in_call(&rt, &at);
+    look(&to, "call-on", &ann.app, 800.);
+    ann.does(Message::Noise);
+    look(&to, "call-off", &ann.app, 800.);
+}
+
+#[test]
+fn a_new_message_is_heard_unless_it_is_being_read() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let says = |ben: &mut Person, ann: &mut Person, what: &str| {
+        ben.says(what);
+        ben.until("Ben sees his own", |a| texts(a).iter().any(|t| *t == what));
+        ann.until("Ann gets it", |a| texts(a).iter().any(|t| *t == what));
+    };
+    says(&mut ben, &mut ann, "one");
+    assert!(ann.app.cues.is_empty(), "she is reading it");
+    ann.does(Message::Focused(false));
+    says(&mut ben, &mut ann, "two");
+    assert_eq!(ann.app.cues, [Cue::Message]);
+    assert!(ben.app.cues.is_empty(), "never for our own");
+}
+
+/// Closes the app and opens it again, on the same computer.
+fn opens_again(p: Person, kept: &Keep) -> Person {
+    let mut new = Person::at(&p.rt, "");
+    let task = new.app.remember(p.app.prefs, kept.clone());
+    drop(task);
+    // The same as the task does
+    let key = p.rt.block_on(kept.clone().get());
+    new.does(Message::Kept(key));
+    new
+}
+
+#[test]
+fn people_stay_signed_in() {
+    let (rt, at) = server(None);
+    let place = Arc::new(std::sync::Mutex::new(None));
+    let kept = Keep::Here(place.clone());
+    let key = || rt.block_on(kept.clone().get());
+    let inside = |a: &App| a.home.as_ref().is_some_and(|h| h.now.is_some() && !h.users.is_empty());
+    let mut ann = Person::at(&rt, &at);
+    let _ = ann.app.remember(Prefs::default(), kept.clone());
+    assert!(!ann.app.gate.busy && ann.app.gate.server == at, "another server than the last time");
+    ann.click("I have an invite code");
+    for m in [Message::User("ann".into()), Message::Pass("correct horse".into()), Message::Invite(INVITE.into()), Message::Enter] {
+        ann.does(m);
+    }
+    ann.until("she is in", inside);
+    let first = key().expect("it is kept");
+    assert!(!format!("{first:?}").contains(&*first.token));
+
+    // The next time she just is
+    let mut ann = opens_again(ann, &kept);
+    ann.until("she is in again", inside);
+    assert_eq!((ann.home().user(ann.home().s.me).unwrap().display_name.as_str(), ann.app.gate.user.as_str()), ("ann", "ann"));
+
+    // Without a connection the key stays, and she can try again
+    let server = std::mem::replace(&mut ann.app.prefs.server, "127.0.0.1:1".into());
+    let gone = Key { server: "http://127.0.0.1:1".into(), ..first.clone() };
+    *place.lock().unwrap() = Some(gone.clone());
+    let mut ann = opens_again(ann, &kept);
+    ann.until("it is not there", |a| a.gate.why.is_some());
+    assert_eq!((ann.app.gate.why.as_deref(), key()), (Some("Can't reach the server."), Some(gone)));
+    assert!(ann.app.gate.old_key().is_some() && ann.app.home.is_none());
+
+    // A key never goes to another server than its own
+    ann.app.prefs.server = server;
+    let mut ann = opens_again(ann, &kept);
+    assert!(ann.app.gate.key.is_none() && !ann.app.gate.busy);
+    *place.lock().unwrap() = Some(first.clone());
+    ann.does(Message::Kept(Some(first.clone())));
+    ann.until("she is in once more", inside);
+
+    // Signing out ends it here and on the server
+    ann.does(Message::SignOut);
+    assert_eq!(key(), None);
+    ann.until("the server knows", |_| rt.block_on(net::resume(first.clone())).is_err_and(|f| f.signed_out));
+    // An old copy of the key is refused and thrown away, and the name is still there
+    *place.lock().unwrap() = Some(first);
+    let mut ann = opens_again(ann, &kept);
+    ann.until("an answer", |a| !a.gate.busy);
+    assert_eq!((ann.app.gate.why.as_deref(), ann.app.gate.user.as_str(), key()), (Some("Please sign in again."), "ann", None));
+    ann.does(Message::Pass("correct horse".into()));
+    ann.does(Message::Enter);
+    ann.until("she is in with her password", inside);
 }

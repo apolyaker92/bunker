@@ -11,8 +11,12 @@
 
 mod art;
 mod glyphs;
+mod denoise;
 mod desk;
+mod keep;
 mod net;
+mod prefs;
+mod sound;
 mod video;
 mod voice;
 
@@ -22,6 +26,9 @@ use iced::widget::text::Shaping;
 use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container, hover, image, operation, row, scrollable, space, stack, text, text_editor, text_input, tooltip};
 use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, event, keyboard, task, window};
 use net::{Answer, Attached, Channel, Emoji, Fail, Gif, Gifs, Group, Line, Live, Msg, Page, Pass, Post, Session, Step, User};
+use keep::{Keep, Key};
+use prefs::Prefs;
+use sound::Cue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,12 +58,17 @@ struct App {
     calls: u32,
     muted: bool,
     audio: Audio,
+    prefs: Prefs,
+    keep: Keep,
     feed: Arc<Feed>,
     started: Instant,
     /// The window is the one in use. Pictures only move then.
     focused: bool,
     /// `--shot`: the view and the file.
     shot: Option<(String, String)>,
+    /// The sounds that would have been heard.
+    #[cfg(test)]
+    cues: Vec<Cue>,
 }
 
 /// The sign-in screen.
@@ -70,6 +82,8 @@ struct Gate {
     new: bool,
     busy: bool,
     why: Option<String>,
+    /// From the last time. It is used while no password is typed.
+    key: Option<Key>,
 }
 
 /// Everything known while signed in.
@@ -226,6 +240,8 @@ enum Message {
     Invite(String),
     NewHere,
     Enter,
+    /// The key from the last time.
+    Kept(Option<Key>),
     Entered(Answer<Session>),
     SignOut,
     /// An answer or news for one sign-in.
@@ -300,6 +316,8 @@ enum Message {
     Voice(u32, Event),
     Leave,
     Mute,
+    /// Turns the noise filter on or off.
+    Noise,
     Share,
     Sources(Vec<(String, Pick)>),
     Pick(Option<Pick>),
@@ -330,7 +348,32 @@ const EMOJI: [&str; 24] = [
 
 impl App {
     fn new() -> (Self, Task<Message>) {
-        Self::start(std::env::args().skip(1).collect(), std::env::var("CHAT_PASSWORD").ok())
+        let (mut app, task) = Self::start(std::env::args().skip(1).collect(), std::env::var("CHAT_PASSWORD").ok());
+        // Trying things out leaves no traces
+        if app.audio == Audio::Silent {
+            return (app, task);
+        }
+        app.cue(Cue::Startup);
+        let again = app.remember(Prefs::load(Prefs::usual()), Keep::System("Bunker"));
+        (app, Task::batch([task, again]))
+    }
+
+    /// Picks up where we were the last time, unless we were started for something else.
+    fn remember(&mut self, prefs: Prefs, keep: Keep) -> Task<Message> {
+        (self.prefs, self.keep) = (prefs, keep);
+        let g = &mut self.gate;
+        if g.busy || !g.user.is_empty() {
+            return Task::none();
+        }
+        if g.server.is_empty() {
+            g.server = self.prefs.server.clone();
+        }
+        if net::address(&g.server) != net::address(&self.prefs.server) {
+            return Task::none();
+        }
+        g.user = self.prefs.user.clone();
+        g.busy = true;
+        Task::perform(self.keep.clone().get(), Message::Kept)
     }
 
     fn start(mut args: Vec<String>, pass: Option<String>) -> (Self, Task<Message>) {
@@ -358,10 +401,14 @@ impl App {
             calls: 0,
             muted: false,
             audio: if silent || shot.is_some() { Audio::Silent } else { Audio::Devices },
+            prefs: Prefs::default(),
+            keep: Keep::Nowhere,
             feed: Arc::default(),
             started: Instant::now(),
             focused: true,
             shot,
+            #[cfg(test)]
+            cues: vec![],
         };
         let task = match app.shot.as_ref().map(|s| s.0.as_str()) {
             Some(view @ ("signin" | "register")) => {
@@ -373,6 +420,14 @@ impl App {
             _ => Task::none(),
         };
         (app, task)
+    }
+
+    fn cue(&mut self, c: Cue) {
+        #[cfg(test)]
+        self.cues.push(c);
+        if self.audio == Audio::Devices {
+            c.play();
+        }
     }
 
     fn title(&self) -> String {
@@ -421,6 +476,9 @@ impl App {
 
     fn sign_out(&mut self, why: Option<String>) {
         self.leave();
+        if let Some(h) = &self.home {
+            self.keep.forget(h.s.key());
+        }
         self.visit += 1;
         self.home = None;
         self.note = None;
@@ -433,21 +491,41 @@ impl App {
 
     fn update(&mut self, m: Message) -> Task<Message> {
         match m {
-            Message::Server(s) => self.gate.server = s,
-            Message::User(s) => self.gate.user = s,
+            Message::Server(s) => (self.gate.server, self.gate.key) = (s, None),
+            Message::User(s) => (self.gate.user, self.gate.key) = (s, None),
             Message::Pass(s) => self.gate.pass = s,
             Message::Invite(s) => self.gate.invite = s,
             Message::NewHere => (self.gate.new, self.gate.why) = (!self.gate.new, None),
+            Message::Kept(key) => {
+                let g = &mut self.gate;
+                g.busy = false;
+                g.key = key.filter(|k| net::address(&g.server).is_ok_and(|s| *s == *k.server));
+                if g.key.is_some() {
+                    return self.update(Message::Enter);
+                }
+            }
             Message::Enter if self.gate.busy || self.home.is_some() => {}
             Message::Enter => {
                 let g = &mut self.gate;
                 (g.busy, g.why) = (true, None);
+                if let Some(key) = g.old_key() {
+                    return Task::perform(net::resume(key.clone()), Message::Entered);
+                }
                 let entering = net::enter(g.server.clone(), g.user.clone(), g.pass.clone(), g.new.then(|| g.invite.clone()));
                 return Task::perform(entering, Message::Entered);
             }
-            Message::Entered(Err(f)) => (self.gate.busy, self.gate.why) = (false, Some(f.why)),
+            Message::Entered(Err(f)) => {
+                // Without a connection the key is still good. When the server refuses it, it is not.
+                if f.signed_out && self.gate.old_key().is_some() && let Some(key) = self.gate.key.take() {
+                    self.keep.forget(key);
+                }
+                (self.gate.busy, self.gate.why) = (false, Some(f.why));
+            }
             Message::Entered(Ok(s)) => {
                 self.gate = Gate { server: std::mem::take(&mut self.gate.server), user: std::mem::take(&mut self.gate.user), ..Default::default() };
+                (self.prefs.server, self.prefs.user) = (self.gate.server.trim().into(), self.gate.user.trim().into());
+                self.prefs.save();
+                self.keep.put(s.key());
                 self.visit += 1;
                 let visit = self.visit;
                 let (line, news) = s.live();
@@ -510,7 +588,7 @@ impl App {
                 }
                 return iced::exit();
             }
-            m @ (Message::Join(_) | Message::Passed(..) | Message::Voice(..) | Message::Leave | Message::Mute | Message::Share | Message::Sources(_) | Message::Pick(_)) => return self.in_call(m),
+            m @ (Message::Join(_) | Message::Passed(..) | Message::Voice(..) | Message::Leave | Message::Mute | Message::Noise | Message::Share | Message::Sources(_) | Message::Pick(_)) => return self.in_call(m),
             m => return self.at_home(m),
         }
         Task::none()
@@ -931,6 +1009,11 @@ impl App {
                 if !mine && let Some(c) = h.channels.iter_mut().find(|c| c.id == id) {
                     c.unread += 1;
                 }
+                // Not for what is being read right now
+                let reading = self.focused && self.view == View::Chat && h.now == Some(id);
+                if !mine && !reading {
+                    self.cue(Cue::Message);
+                }
                 return Task::batch([self.seen(), self.pictures()]);
             }
             Live::MessageEdit { channel_id, id, content, edited_at } => {
@@ -1003,7 +1086,7 @@ impl App {
             },
             Live::VoiceAdmin { action, user_id } if user_id == h.s.me && self.call.is_some() => {
                 if action == "kick" {
-                    self.leave();
+                    self.hang_up();
                     self.note = Some("An admin took you out of the call.".into());
                 } else if !self.muted {
                     self.note = Some("An admin muted you.".into());
@@ -1114,6 +1197,7 @@ impl App {
             Message::Passed(n, a) if n == self.calls => match (a, &mut self.call) {
                 (Ok(pass), Some(call)) => {
                     let (line, events) = voice::join(pass.url, pass.token, self.audio, self.feed.clone());
+                    line.send(Command::Filter(self.prefs.noise_filter));
                     if self.muted {
                         line.send(Command::Mute(true));
                     }
@@ -1130,14 +1214,28 @@ impl App {
                 let Some(call) = self.call.as_mut().filter(|_| n == self.calls) else { return Task::none() };
                 match e {
                     Event::Joined => {
-                        call.status = "";
+                        // Also comes when a lost connection is back
+                        if std::mem::take(&mut call.status) == "Connecting" {
+                            self.cue(Cue::Join);
+                        }
                         self.report();
                         if self.shot.as_ref().is_some_and(|s| s.0 == "share") {
                             self.tell(Command::Share(Some(Pick::Test)));
                         }
                     }
                     Event::Reconnecting => call.status = "Reconnecting",
-                    Event::People(p) => call.people = p,
+                    Event::People(p) => {
+                        let new = |a: &[voice::Person], b: &[voice::Person]| a.iter().any(|x| !x.me && !b.iter().any(|y| y.id == x.id));
+                        // The first list is of those who were here before us
+                        let known = !call.people.is_empty() && call.status.is_empty();
+                        let (came, went) = (known && new(&p, &call.people), known && new(&call.people, &p));
+                        call.people = p;
+                        if came {
+                            self.cue(Cue::SomeoneJoins);
+                        } else if went {
+                            self.cue(Cue::SomeoneLeaves);
+                        }
+                    }
                     Event::Showing(p) => call.showing = p,
                     Event::Sharing(on) => {
                         call.sharing = on;
@@ -1145,16 +1243,24 @@ impl App {
                     }
                     Event::Problem(why) => self.note = Some(why),
                     Event::Ended(why) => {
-                        self.leave();
+                        self.hang_up();
                         self.note = why;
                     }
                 }
             }
-            Message::Leave => self.leave(),
+            Message::Leave => self.hang_up(),
             Message::Mute => {
                 self.muted = !self.muted;
                 self.tell(Command::Mute(self.muted));
+                if self.call.is_some() {
+                    self.cue(if self.muted { Cue::Mute } else { Cue::Unmute });
+                }
                 self.report();
+            }
+            Message::Noise => {
+                self.prefs.noise_filter = !self.prefs.noise_filter;
+                self.prefs.save();
+                self.tell(Command::Filter(self.prefs.noise_filter));
             }
             Message::Share => {
                 let Some(call) = &mut self.call else { return Task::none() };
@@ -1181,6 +1287,15 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// Leaves the call, and lets us hear it if we got as far as being in it.
+    fn hang_up(&mut self) {
+        let was_in = self.call.as_ref().is_some_and(|c| c.status != "Connecting");
+        self.leave();
+        if was_in {
+            self.cue(Cue::Leave);
+        }
     }
 
     fn tell(&self, c: Command) {
@@ -1675,6 +1790,7 @@ impl App {
         };
         let controls = row![
             ctl("Mute", self.muted, Message::Mute),
+            ctl(if self.prefs.noise_filter { "Noise filter on" } else { "Noise filter off" }, self.prefs.noise_filter, Message::Noise),
             ctl(if call.sharing { "Stop sharing" } else { "Share screen" }, call.sharing || call.picking.is_some(), Message::Share),
             ctl("Back to chat", false, Message::BackToChat),
             solid("Leave", ORANGE, BLACK, Message::Leave),
@@ -1696,7 +1812,7 @@ impl App {
         if g.new {
             who = who.push(line("Invite code", "", &g.invite, Message::Invite));
         }
-        let button = if g.busy { "One moment" } else if g.new { "Create account" } else { "Sign in" };
+        let button = if g.busy { "One moment" } else if g.old_key().is_some() { "Try again" } else if g.new { "Create account" } else { "Sign in" };
         who = who.push(cut_button(button, 170., ORANGE, Message::Enter)).spacing(20).align_y(iced::Bottom);
         let other = if g.new { "I have an account" } else { "I have an invite code" };
         let mut foot = row![plain(mono(other, 14., STONE)).padding(0).on_press(Message::NewHere)].spacing(28).align_y(Center).height(22);
@@ -1704,6 +1820,13 @@ impl App {
             foot = foot.push(text(why).font(bold()).color(ORANGE));
         }
         fill(BLACK, column![canvas(Art::SignIn("Bunker")).width(Fill).height(Fill), column![who, foot].spacing(18).padding([24, 40])]).into()
+    }
+}
+
+impl Gate {
+    /// The key, if that is how we want to get in.
+    fn old_key(&self) -> Option<&Key> {
+        self.key.as_ref().filter(|_| self.pass.is_empty() && !self.new)
     }
 }
 

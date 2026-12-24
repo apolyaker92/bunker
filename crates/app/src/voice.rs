@@ -1,6 +1,7 @@
 //! Calls over LiveKit: joining, the microphone, who is talking, and screen shares.
 //! It knows nothing about the interface. Commands go in, events come out, and pictures go to a `Feed`.
 
+use crate::sound::Sound;
 use crate::video::Feed;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{StreamExt, select};
@@ -8,12 +9,14 @@ use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec, VideoEnco
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource, native::NativeAudioSource};
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::desktop_capturer::{CaptureError, CaptureSource, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions, DesktopFrame};
 use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::video_frame::{NV12Buffer, VideoFrame, VideoRotation, native::VideoFrameBufferExt};
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource};
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit::webrtc::video_track::RtcVideoTrack;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -57,6 +60,8 @@ pub enum Pick {
 
 pub enum Command {
     Mute(bool),
+    /// Whether noise is taken out of the microphone.
+    Filter(bool),
     Share(Option<Pick>),
 }
 
@@ -124,39 +129,35 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
     let me = room.local_participant();
     tell(Event::Joined);
 
-    // Keeps the speakers and microphone open for as long as the call lasts
-    let mut _devices = None;
+    // The speakers and the microphone, open for as long as the call lasts
+    let mut sound = None;
     let mut _tone = None;
     let source = match audio {
-        Audio::Devices => match PlatformAudio::new() {
-            Ok(d) => {
-                let s = d.rtc_source();
-                _devices = Some(d);
-                Some(s)
-            }
-            Err(_) => None,
-        },
+        Audio::Devices => {
+            // It is clean before it gets here
+            let s = NativeAudioSource::new(AudioSourceOptions::default(), crate::sound::RATE, 1, 0);
+            let out = out.clone();
+            sound = Some(Sound::open(s.clone(), move |why| drop(out.unbounded_send(Event::Problem(why.into())))));
+            RtcAudioSource::Native(s)
+        }
         Audio::Silent => {
             let s = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
             _tone = Some(Stop::new(tokio::spawn(tone(s.clone()))));
-            Some(RtcAudioSource::Native(s))
+            RtcAudioSource::Native(s)
         }
     };
     let mut mic = None;
-    if let Some(source) = source {
-        let track = LocalAudioTrack::create_audio_track("microphone", source);
-        let o = TrackPublishOptions { source: TrackSource::Microphone, audio_encoding: Some(AudioEncoding { max_bitrate: 96_000 }), ..Default::default() };
-        match me.publish_track(LocalTrack::Audio(track.clone()), o).await {
-            Ok(_) => mic = Some(track),
-            Err(_) => tell(Event::Problem("Your microphone could not be sent. You can still listen.".into())),
-        }
-    } else {
-        tell(Event::Problem("No microphone or speakers were found.".into()));
+    let track = LocalAudioTrack::create_audio_track("microphone", source);
+    let o = TrackPublishOptions { source: TrackSource::Microphone, audio_encoding: Some(AudioEncoding { max_bitrate: 96_000 }), ..Default::default() };
+    match me.publish_track(LocalTrack::Audio(track.clone()), o).await {
+        Ok(_) => mic = Some(track),
+        Err(_) => tell(Event::Problem("Your microphone could not be sent. You can still listen.".into())),
     }
 
     let mut events = tokio_stream(events).fuse();
     let mut inbox = inbox.fuse();
     let mut shares: Vec<Shared> = Vec::new();
+    let mut hearing: HashMap<TrackSid, Stop> = HashMap::new();
     let mut watching: Option<(TrackSid, Stop)> = None;
     let mut sending: Option<(TrackSid, Capture)> = None;
     let mut last = Vec::new();
@@ -187,7 +188,14 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
                 Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Video(t), publication, participant }) if publication.source() == TrackSource::Screenshare => {
                     shares.push(Shared { sid: publication.sid(), who: person(&Participant::Remote(participant), false), track: t.rtc_track() });
                 }
-                Some(RoomEvent::TrackUnsubscribed { publication, .. }) => shares.retain(|s| s.sid != publication.sid()),
+                Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(t), publication, .. }) => if let Some(s) = &sound {
+                    let (sid, others) = (publication.sid(), s.others.clone());
+                    hearing.insert(sid.clone(), Stop::new(tokio::spawn(hear(t, sid, others))));
+                },
+                Some(RoomEvent::TrackUnsubscribed { publication, .. }) => {
+                    shares.retain(|s| s.sid != publication.sid());
+                    hearing.remove(&publication.sid());
+                }
                 // Our own track keeps working after a full reconnect, under a new number
                 Some(RoomEvent::LocalTrackRepublished { previous_sid, publication, .. }) => {
                     for s in shares.iter_mut().filter(|s| s.sid == previous_sid) {
@@ -201,8 +209,11 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
             },
             c = inbox.next() => match c {
                 None => break Ok(()),
-                Some(Command::Mute(true)) => if let Some(m) = &mic { m.mute() },
-                Some(Command::Mute(false)) => if let Some(m) = &mic { m.unmute() },
+                Some(Command::Mute(on)) => {
+                    if let Some(s) = &sound { s.mute(on) }
+                    if let Some(m) = &mic { if on { m.mute() } else { m.unmute() } }
+                }
+                Some(Command::Filter(on)) => if let Some(s) = &sound { s.filter(on) },
                 Some(Command::Share(pick)) => {
                     stop_share(&me, &mut sending, &mut shares).await;
                     if let Some(pick) = pick {
@@ -266,6 +277,22 @@ async fn watch(track: RtcVideoTrack, feed: Arc<Feed>) {
     let mut frames = NativeVideoStream::new(track);
     while let Some(f) = frames.next().await {
         feed.put(&*f.buffer);
+    }
+}
+
+/// Hands what someone says to the speakers.
+async fn hear(track: RemoteAudioTrack, sid: TrackSid, others: Arc<crate::sound::Others>) {
+    /// Also when the task is stopped halfway.
+    struct Gone(String, Arc<crate::sound::Others>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.1.gone(&self.0);
+        }
+    }
+    let who = Gone(sid.to_string(), others);
+    let mut frames = NativeAudioStream::new(track.rtc_track(), crate::sound::RATE as i32, 2);
+    while let Some(f) = frames.next().await {
+        who.1.say(&who.0, &f.data);
     }
 }
 
@@ -528,6 +555,41 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    /// What someone says gets as far as the speakers' side.
+    #[test]
+    #[ignore]
+    fn what_they_say_arrives() {
+        let name = format!("hear-{}", std::process::id());
+        let _ann = Guest::new(&name, "Ann");
+        let others = Arc::<crate::sound::Others>::default();
+        RUNTIME.block_on(async {
+            let (_room, mut events) = Room::connect(URL, &pass(&name, "Ben"), RoomOptions::default()).await.unwrap();
+            let track = async {
+                loop {
+                    if let RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(t), publication, .. } = events.recv().await.unwrap() {
+                        return (t, publication.sid());
+                    }
+                }
+            };
+            let (track, sid) = tokio::time::timeout(Duration::from_secs(10), track).await.unwrap();
+            let task = Stop::new(tokio::spawn(hear(track, sid, others.clone())));
+            let mut out = vec![0.; 960];
+            let mut loud = 0;
+            let mut every = tokio::time::interval(Duration::from_millis(10));
+            for _ in 0..300 {
+                every.tick().await;
+                others.mix(&mut out);
+                loud += usize::from(out.iter().any(|s| s.abs() > 0.1));
+            }
+            println!("her tone was there in {loud} of 300 pieces");
+            assert!(loud > 240, "{loud}");
+            drop(task);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            others.mix(&mut out);
+            assert!(out.iter().all(|s| *s == 0.), "nothing is left of her");
+        });
     }
 
     /// Opens the microphone and speakers for a moment, alone in a room, so nothing is heard.
