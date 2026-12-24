@@ -101,8 +101,17 @@ struct Home {
     moving: bool,
     emojis: Vec<Emoji>,
     panel: Option<Panel>,
+    /// The box above our own name, for changing our picture.
+    own: Option<Own>,
     search: Search,
     desk: desk::Desk,
+}
+
+#[derive(Default)]
+struct Own {
+    /// The chosen picture, as it will be sent and as it is shown.
+    new: Option<(Vec<u8>, Picture)>,
+    busy: bool,
 }
 
 /// What is open above the place to write.
@@ -266,6 +275,14 @@ enum Message {
     MadeEmoji(Answer<Emoji>),
     Removing,
     RemoveEmoji(i64),
+    // Our own picture
+    Own,
+    ChooseFace,
+    NewFace(Option<PathBuf>),
+    ChosenFace(Result<(Vec<u8>, Picture), String>),
+    /// Saves the chosen picture, or takes away the one we have.
+    SetFace(bool),
+    FaceSet(Answer<Option<i64>>),
     CanSearch(Answer<bool>),
     GifWords(String),
     FindGifs(u32),
@@ -454,6 +471,7 @@ impl App {
                     moving: false,
                     emojis: vec![],
                     panel: None,
+                    own: None,
                     search: Search::default(),
                     desk: Default::default(),
                 });
@@ -627,6 +645,43 @@ impl App {
             Message::RemoveEmoji(id) => {
                 let s = h.s.clone();
                 return self.ask(s.remove_emoji(id), Message::Done);
+            }
+            Message::Own => h.own = if h.own.is_some() { None } else { Some(Own::default()) },
+            Message::ChooseFace => {
+                let pick = rfd::AsyncFileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file();
+                return self.ask(pick, |f| Message::NewFace(f.map(|f| f.path().to_owned())));
+            }
+            Message::NewFace(Some(path)) => {
+                let work = tokio::task::spawn_blocking(move || new_face(&path));
+                return self.ask(work, |a| Message::ChosenFace(a.unwrap_or_else(|_| Err("Can't read that picture.".into()))));
+            }
+            Message::ChosenFace(Ok(new)) => h.own = Some(Own { new: Some(new), busy: false }),
+            Message::ChosenFace(Err(why)) => self.note = Some(why),
+            Message::SetFace(new) => {
+                let Some(own) = h.own.as_mut().filter(|o| !o.busy) else { return Task::none() };
+                let picture = own.new.as_ref().filter(|_| new).map(|n| n.0.clone());
+                if picture.is_some() == new {
+                    own.busy = true;
+                    let work = h.s.clone().set_face(picture);
+                    return self.ask(work, Message::FaceSet);
+                }
+            }
+            Message::FaceSet(Ok(at)) => {
+                let shown = h.own.take().and_then(|o| o.new).map(|n| n.1);
+                let me = h.s.me;
+                if let Some(u) = h.users.iter_mut().find(|u| u.id == me) {
+                    u.avatar_at = at;
+                    // We have it already, so there is nothing to wait for
+                    if let (Some(path), Some(p)) = (face_path(u), shown) {
+                        h.pictures.insert(path, Some(p));
+                    }
+                }
+            }
+            Message::FaceSet(Err(f)) => {
+                if let Some(own) = &mut h.own {
+                    own.busy = false;
+                }
+                self.fail(f);
             }
             Message::ShowGifs => {
                 if matches!(h.panel, Some(Panel::Gifs)) {
@@ -1255,15 +1310,33 @@ impl App {
         let me = h.user(h.s.me);
         let mut own = row![].spacing(12).align_y(Center).padding([12, 20]).height(BOTTOM);
         if let Some(u) = me {
-            own = own.push(h.face(u, 34.)).push(text(&u.display_name).font(bold()).color(BONE).shaping(Shaping::Advanced));
+            let name = container(text(&u.display_name).font(bold()).color(BONE).shaping(Shaping::Advanced).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+            own = own.push(h.face(u, 34.)).push(name);
         }
         column![
             scrollable(Column::with_children(list).width(Fill)).height(Fill),
             rooms.map(|r| fill(VIOLET, r).height(iced::Shrink).max_height(300)),
-            own,
+            me.zip(h.own.as_ref()).map(|(u, o)| self.own(h, u, o)),
+            plain(own).padding(0).width(Fill).on_press(Message::Own),
         ]
         .width(272)
         .into()
+    }
+
+    /// Changing our own picture.
+    fn own<'a>(&'a self, h: &'a Home, u: &'a User, o: &'a Own) -> Element<'a, Message> {
+        let link = |s: &'static str, m| plain(mono(s, 14., BONE)).padding([5, 0]).on_press(m);
+        let (face, choices) = match &o.new {
+            _ if o.busy => (None, column![mono("Saving", 14., STONE)]),
+            Some(_) => (None, column![cut_button("Save", 110., ORANGE, Message::SetFace(true)), link("Choose another", Message::ChooseFace), link("Cancel", Message::Own)]),
+            None => {
+                let remove = u.avatar_at.map(|_| link("Remove", Message::SetFace(false)));
+                (Some(h.face(u, 96.)), column![link("Choose picture", Message::ChooseFace), remove, link("Close", Message::Own)])
+            }
+        };
+        let face = face.or_else(|| o.new.as_ref().map(|n| image(n.1.still()).width(96).height(96).into())).unwrap_or_else(|| h.face(u, 96.));
+        let all = column![mono("Your picture", 14., STONE), row![face, choices.spacing(2)].spacing(14).align_y(Center)].spacing(10);
+        container(all).width(Fill).padding(iced::Padding { top: 16., right: 12., bottom: 6., left: 20. }).into()
     }
 
     fn chat<'a>(&'a self, h: &'a Home) -> Element<'a, Message> {
@@ -1790,26 +1863,60 @@ fn decode_moving(bytes: &[u8], limits: ::image::Limits) -> Option<Picture> {
     (!frames.is_empty()).then_some(Picture { frames, w: tw as f32, h: th as f32 })
 }
 
+/// A picture from this computer: its file, and what it shows.
+fn read_picture(path: &std::path::Path) -> Result<(Vec<u8>, Picture), String> {
+    let wrong = |_| "Can't read that picture.".to_owned();
+    if std::fs::metadata(path).map_err(wrong)?.len() > net::PICTURE_BYTES {
+        return Err("That picture is too big. Use one under 16 MB.".into());
+    }
+    let bytes = std::fs::read(path).map_err(wrong)?;
+    let shown = decode(&bytes).ok_or("That is not a picture this app knows. Use PNG, JPEG, WebP or GIF.")?;
+    Ok((bytes, shown))
+}
+
+fn drawn(p: &Picture) -> Option<::image::DynamicImage> {
+    let image::Handle::Rgba { width, height, pixels, .. } = p.still() else { return None };
+    ::image::RgbaImage::from_raw(width, height, pixels.to_vec()).map(Into::into)
+}
+
+/// The middle of any picture, as a small square. It is drawn anew, which also leaves out where a photo was taken.
+fn new_face(path: &std::path::Path) -> Result<(Vec<u8>, Picture), String> {
+    use ::image::{DynamicImage, ImageFormat};
+    let wrong = || "Can't read that picture.".to_owned();
+    let all = drawn(&read_picture(path)?.1).ok_or_else(wrong)?;
+    let (w, h) = (all.width(), all.height());
+    let side = w.min(h);
+    let clear = all.as_rgba8().is_some_and(|i| i.pixels().any(|p| p.0[3] < 255));
+    // The server takes 200 KB. At these sizes even the worst picture is smaller.
+    let most = if clear { 224 } else { 256 };
+    let mut small = all.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+    if side > most {
+        small = small.thumbnail_exact(most, most);
+    }
+    let side = side.min(most);
+    let shown = Picture { frames: vec![(image::Handle::from_rgba(side, side, small.to_rgba8().into_raw()), 0)], w: side as f32, h: side as f32 };
+    if !clear {
+        small = DynamicImage::from(small.into_rgb8());
+    }
+    let mut bytes = vec![];
+    small.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png).map_err(|_| wrong())?;
+    Ok((bytes, shown))
+}
+
 /// Makes any picture small enough for an emoji, and suggests a name.
 fn new_emoji(path: &std::path::Path) -> Result<(Vec<u8>, Picture, String), String> {
     use ::image::ImageFormat;
     const MOST: usize = 256 << 10;
     let wrong = || "Can't read that picture.".to_owned();
-    if std::fs::metadata(path).map_err(|_| wrong())?.len() > net::PICTURE_BYTES {
-        return Err("That picture is too big. Use one under 16 MB.".into());
-    }
-    let mut bytes = std::fs::read(path).map_err(|_| wrong())?;
-    let shown = decode(&bytes).ok_or("That is not a picture this app knows. Use PNG, JPEG, WebP or GIF.")?;
+    let (mut bytes, shown) = read_picture(path)?;
     if shown.moves() {
         if bytes.len() > MOST {
             return Err("A moving emoji can be 256 KB at most.".into());
         }
     } else {
         // Drawn anew at the size it is needed. That also leaves out where a photo was taken.
-        let image::Handle::Rgba { width, height, pixels, .. } = shown.still() else { return Err(wrong()) };
-        let all = ::image::RgbaImage::from_raw(width, height, pixels.to_vec()).ok_or_else(wrong)?;
-        let all = ::image::DynamicImage::from(all);
-        let small = if width > 128 || height > 128 { all.thumbnail(128, 128) } else { all };
+        let all = drawn(&shown).ok_or_else(wrong)?;
+        let small = if all.width() > 128 || all.height() > 128 { all.thumbnail(128, 128) } else { all };
         bytes.clear();
         small.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png).map_err(|_| wrong())?;
     }

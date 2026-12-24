@@ -511,6 +511,21 @@ impl Session {
     pub async fn remove_emoji(self, id: i64) -> Answer<()> {
         ask::<Value>(self.request(Method::DELETE, &format!("emojis/{id}"))).await.map(drop)
     }
+    /// Our own picture. `None` takes it away. Says when it was changed.
+    pub async fn set_face(self, picture: Option<Vec<u8>>) -> Answer<Option<i64>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Set {
+            avatar_at: Option<i64>,
+        }
+        let to = |how| self.request(how, "users/me/avatar");
+        ask::<Set>(match picture {
+            Some(p) => to(Method::PUT).body(p),
+            None => to(Method::DELETE),
+        })
+        .await
+        .map(|a| a.avatar_at)
+    }
     /// Whether this server can search Giphy.
     pub async fn can_search(self) -> Answer<bool> {
         #[derive(Deserialize)]

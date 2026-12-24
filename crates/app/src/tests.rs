@@ -898,3 +898,87 @@ fn look(to: &std::path::Path, name: &str, app: &App, height: f32) {
     let mut ui = iced_test::Simulator::with_size(settings, (1280., height), app.view());
     assert!(ui.snapshot(&Theme::Light).unwrap().matches_image(to.join(name)).unwrap(), "remove the old pictures first");
 }
+
+#[test]
+fn changing_our_own_picture() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let dir = Folder::new("face");
+    let me = ben.home().s.me;
+    let face = move |a: &App| {
+        let h = a.home.as_ref().unwrap();
+        h.user(me).and_then(face_path).and_then(|p| h.pictures.get(&p).cloned().flatten())
+    };
+    ann.until("Ann hears of Ben", |a| a.home.as_ref().unwrap().user(me).is_some());
+    // The middle of a wide photo: orange, with grey at both sides
+    let photo = dir.0.join("photo.png");
+    ::image::RgbImage::from_fn(900, 300, |x, _| ::image::Rgb(if (300..600).contains(&x) { [255, 77, 0] } else { [90, 90, 90] })).save(&photo).unwrap();
+
+    ben.click("ben");
+    assert!(ben.sees("Choose picture") && !ben.sees("Remove"));
+    ben.does(Message::NewFace(Some(photo.clone())));
+    ben.until("he sees it first", |a| a.home.as_ref().unwrap().own.as_ref().is_some_and(|o| o.new.is_some()));
+    assert!(face(&ben.app).is_none(), "nothing changes before it is saved");
+    ben.click("Cancel");
+    assert!(ben.home().own.is_none());
+    ben.does(Message::NewFace(Some(photo)));
+    ben.until("he sees it first", |a| a.home.as_ref().unwrap().own.is_some());
+    // The button is drawn, so it has no text to find
+    ben.does(Message::SetFace(true));
+    ben.until("it is saved", |a| a.home.as_ref().unwrap().own.is_none());
+    ann.until("Ann sees it", |a| face(a).is_some());
+    for a in [&ann.app, &ben.app] {
+        let all = drawn(&face(a).unwrap()).unwrap().into_rgba8();
+        assert_eq!(all.width(), all.height());
+        assert!(all.pixels().all(|p| p.0[0] > 200), "only the middle");
+    }
+
+    ben.click("ben");
+    ben.does(Message::NewFace(Some(dir.file("notes.png", b"not a picture"))));
+    ben.until("the refusal", |a| a.note.as_deref().is_some_and(|n| n.starts_with("That is not a picture")));
+    ben.click("Remove");
+    ben.until("it is gone", |a| face(a).is_none() && a.home.as_ref().unwrap().own.is_none());
+    ann.until("for Ann too", |a| face(a).is_none());
+}
+
+/// The server takes 200 KB. Noise is what gets smaller the least.
+#[test]
+fn any_picture_becomes_a_small_square() {
+    let dir = Folder::new("squares");
+    let mut n = 1u32;
+    let mut noise = || {
+        n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (n >> 24) as u8
+    };
+    let (a, b, c) = (dir.0.join("a.png"), dir.0.join("b.png"), dir.0.join("c.png"));
+    ::image::RgbImage::from_fn(256, 256, |_, _| ::image::Rgb([noise(), noise(), noise()])).save(&a).unwrap();
+    ::image::RgbaImage::from_fn(224, 240, |_, _| ::image::Rgba([noise(), noise(), noise(), noise()])).save(&b).unwrap();
+    ::image::RgbImage::from_fn(900, 3, |_, _| ::image::Rgb([9, 9, 9])).save(&c).unwrap();
+    for (path, side) in [(a, 256.), (b, 224.), (c, 3.)] {
+        let (bytes, shown) = new_face(&path).unwrap();
+        assert!(bytes.len() <= 200 * 1024, "{} bytes", bytes.len());
+        assert_eq!((shown.w, shown.h), (side, side), "{path:?}");
+    }
+}
+
+#[test]
+#[ignore = "makes pictures to look at"]
+fn pictures_of_our_own_picture() {
+    let to = PathBuf::from(std::env::var("CHAT_LOOK").expect("CHAT_LOOK is a folder"));
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    ann.says("Cabin is booked for Friday");
+    ann.until("it is sent", |a| texts(a).len() == 1);
+    ann.does(Message::Own);
+    look(&to, "face-none", &ann.app, 800.);
+    let photo = to.join("photo.png");
+    ::image::RgbImage::from_fn(900, 600, |x, y| ::image::Rgb([(x / 4) as u8, (y / 3) as u8, 160])).save(&photo).unwrap();
+    ann.does(Message::NewFace(Some(photo)));
+    ann.until("it can be saved", |a| a.home.as_ref().unwrap().own.as_ref().is_some_and(|o| o.new.is_some()));
+    look(&to, "face-new", &ann.app, 800.);
+    ann.does(Message::SetFace(true));
+    ann.until("it is saved", |a| a.home.as_ref().unwrap().own.is_none());
+    ann.does(Message::Own);
+    look(&to, "face-set", &ann.app, 800.);
+}
