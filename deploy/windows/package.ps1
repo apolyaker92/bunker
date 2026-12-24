@@ -4,7 +4,8 @@ param([string]$Nsis = "makensis", [string]$Key = "$HOME\.bunker\update.key")
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $platform = "x86_64-pc-windows-msvc"
-$release = "$root\target\release"
+$build = "$root\target\package-build"
+$release = "$build\release"
 $out = "$root\target\package"
 
 function Stop-OnFailure($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed" } }
@@ -36,7 +37,13 @@ function Write-Licenses($package, $more, $to) {
 
 Push-Location $root
 try {
-    cargo build --release --locked
+    # Keeps this computer's folders out of the programs. These flags replace the ones in .cargo/config.toml.
+    $flags = $env:CARGO_ENCODED_RUSTFLAGS
+    $env:CARGO_ENCODED_RUSTFLAGS = @(
+        "-Ctarget-feature=+crt-static", "-Clink-arg=/PDBALTPATH:%_PDB%",
+        "--remap-path-prefix=$HOME=home", "--remap-path-prefix=$root=bunker"
+    ) -join [char]0x1f
+    try { cargo build --release --locked --target-dir $build } finally { $env:CARGO_ENCODED_RUSTFLAGS = $flags }
     Stop-OnFailure "The build"
     $version = ([regex]'(?m)^version = "(.+)"').Match([IO.File]::ReadAllText("$root\crates\app\Cargo.toml")).Groups[1].Value
     if (Test-Path $out) { Remove-Item $out -Recurse -Force }
@@ -66,7 +73,8 @@ try {
     Compress-Archive $server "$out\bunker-server-$version-windows-x64.zip"
 
     Remove-Item $client, $server -Recurse -Force
-    Get-ChildItem $out | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
-        Set-Content "$out\SHA256SUMS.txt" -Encoding ascii
+    $sums = Get-ChildItem $out | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)`n" }
+    # Without \r, or Linux can't check them
+    [IO.File]::WriteAllText("$out\SHA256SUMS.txt", -join $sums)
     Get-ChildItem $out | Select-Object Name, Length
 } finally { Pop-Location }
