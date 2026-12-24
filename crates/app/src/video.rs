@@ -1,21 +1,20 @@
 //! Moving video in the interface. Whoever has a picture puts it in the `Feed`; the newest one is
 //! copied into a GPU texture and drawn to fit.
 
+use iced::futures::{Stream, stream};
 use iced::wgpu;
 use iced::widget::shader::{self, Pipeline, Primitive, Viewport};
 use iced::{Rectangle, mouse};
 use livekit::webrtc::video_frame::{VideoBuffer, VideoFormatType};
-use iced::futures::{Stream, stream};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 pub struct Picture {
-    id: u64,
+    pub id: u64,
     pub w: u32,
     pub h: u32,
-    /// Red, green, blue and alpha bytes.
     pub px: Vec<u8>,
 }
 
@@ -28,9 +27,7 @@ impl std::fmt::Debug for Picture {
 #[derive(Debug, Default)]
 pub struct Feed {
     picture: Mutex<Option<Arc<Picture>>>,
-    /// How many pictures have arrived.
     pub arrived: AtomicU64,
-    /// The memory of an old picture, for the next one.
     spare: Mutex<Vec<u8>>,
     news: Notify,
     watched: AtomicBool,
@@ -71,7 +68,6 @@ impl Feed {
     }
 }
 
-/// The feed is watched for as long as its news is listened to.
 pub struct Watched(pub Arc<Feed>);
 
 impl Hash for Watched {
@@ -87,7 +83,6 @@ impl Drop for Looking {
 }
 
 impl Watched {
-    /// Says when there is a new picture.
     pub fn news(&self) -> impl Stream<Item = ()> + use<> {
         self.0.watch(true);
         stream::unfold(Looking(self.0.clone()), |feed| async {
@@ -131,7 +126,11 @@ impl Primitive for Shot {
         let k = (room.width / room.height) / (p.w as f32 / p.h as f32);
         let fit = [k.max(1.), (1. / k).max(1.), 0., 0.].map(f32::to_ne_bytes).concat();
         queue.write_buffer(&gpu.fit, 0, &fit);
-        let size = wgpu::Extent3d { width: p.w, height: p.h, depth_or_array_layers: 1 };
+        let size = wgpu::Extent3d {
+            width: p.w,
+            height: p.h,
+            depth_or_array_layers: 1,
+        };
         if gpu.picture.as_ref().is_none_or(|(t, _)| t.size() != size) {
             gpu.resize(device, size);
         } else if p.id == gpu.last {
@@ -139,7 +138,11 @@ impl Primitive for Shot {
         }
         gpu.last = p.id;
         let texture = &gpu.picture.as_ref().expect("made above").0;
-        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.w * 4), rows_per_image: None };
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(p.w * 4),
+            rows_per_image: None,
+        };
         queue.write_texture(texture.as_image_copy(), &p.px, layout, size);
     }
 
@@ -172,21 +175,50 @@ struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f }
 
 impl Pipeline for Gpu {
     fn new(device: &wgpu::Device, _: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+        });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("video"),
             layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), targets: &[Some(format.into())], compilation_options: Default::default() }),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
             multiview: None,
             cache: None,
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let fit = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Self { pipeline, format, sampler, picture: None, fit, last: 0 }
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let fit = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            format,
+            sampler,
+            picture: None,
+            fit,
+            last: 0,
+        }
     }
 }
 
@@ -199,7 +231,11 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             // Match how the window's surface treats colour, so frames are not brightened twice
-            format: if self.format.is_srgb() { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+            format: if self.format.is_srgb() {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -207,9 +243,18 @@ impl Gpu {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: self.fit.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.fit.as_entire_binding(),
+                },
             ],
         });
         self.picture = Some((texture, bind));

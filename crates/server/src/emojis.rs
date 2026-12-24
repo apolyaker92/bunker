@@ -1,7 +1,12 @@
 //! Emoji people made: a small picture with a name, for everyone on the server to use in messages and reactions.
 
-use std::{sync::Arc, time::Duration};
-
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::chat,
+    db::now_ms,
+    error::{ApiError, ApiResult, internal},
+};
 use axum::{
     Json,
     body::Bytes,
@@ -11,13 +16,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
-
-use crate::{
-    AppState,
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat, internal},
-    db::now_ms,
-};
+use std::{sync::Arc, time::Duration};
 
 pub const MAX_BYTES: usize = 256 * 1024;
 const MAX_PER_PERSON: i64 = 100;
@@ -31,13 +30,14 @@ fn emoji_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     })
 }
 
-/// `GET /api/emojis`: every emoji anyone made, by name.
 pub async fn list(State(state): State<Arc<AppState>>, _user: AuthUser) -> ApiResult<Value> {
     let rows = sqlx::query("SELECT id, name, media_id, created_by FROM emojis WHERE deleted_at IS NULL ORDER BY name")
         .fetch_all(&chat(&state).db)
         .await
         .map_err(internal)?;
-    Ok(Json(json!({ "emojis": rows.iter().map(emoji_json).collect::<Vec<_>>() })))
+    Ok(Json(
+        json!({ "emojis": rows.iter().map(emoji_json).collect::<Vec<_>>() }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -45,8 +45,12 @@ pub struct NewEmoji {
     name: String,
 }
 
-/// `POST /api/emojis?name=...`: make an emoji from the picture in the body. Anyone can.
-pub async fn create(State(state): State<Arc<AppState>>, user: AuthUser, Query(query): Query<NewEmoji>, body: Bytes) -> ApiResult<Value> {
+pub async fn create(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(query): Query<NewEmoji>,
+    body: Bytes,
+) -> ApiResult<Value> {
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     let bad = |why| Err(ApiError(StatusCode::BAD_REQUEST, why));
@@ -55,13 +59,19 @@ pub async fn create(State(state): State<Arc<AppState>>, user: AuthUser, Query(qu
         return bad("An emoji's name is 2 to 32 letters, digits and underscores.");
     }
     if body.len() > MAX_BYTES {
-        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "That emoji is too big. 256 KB at most."));
+        return Err(ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "That emoji is too big. 256 KB at most.",
+        ));
     }
     let Some(mime) = crate::media::sniff(&body) else {
         return bad("Use a PNG, JPEG, WebP or GIF picture.");
     };
     if !chat.allow(&format!("emoji:{}", user.id), 20, Duration::from_secs(60)) {
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Slow down. Try again in a minute."));
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Slow down. Try again in a minute.",
+        ));
     }
     let mine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM emojis WHERE created_by = ? AND deleted_at IS NULL")
         .bind(user.id)
@@ -69,7 +79,10 @@ pub async fn create(State(state): State<Arc<AppState>>, user: AuthUser, Query(qu
         .await
         .map_err(internal)?;
     if mine >= MAX_PER_PERSON && user.role != "admin" {
-        return Err(ApiError(StatusCode::FORBIDDEN, "You have made as many emoji as you can. Delete one first."));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "You have made as many emoji as you can. Delete one first.",
+        ));
     }
     let taken = || ApiError(StatusCode::CONFLICT, "There already is an emoji with that name.");
     let known: Option<i64> = sqlx::query_scalar("SELECT id FROM emojis WHERE name = ? AND deleted_at IS NULL")
@@ -92,8 +105,15 @@ pub async fn create(State(state): State<Arc<AppState>>, user: AuthUser, Query(qu
         Ok(row) => row,
         Err(error) => {
             // Someone else took the name just now, or it failed: the picture has no use either way
-            let _ = sqlx::query("DELETE FROM media WHERE id = ?").bind(&media_id).execute(&chat.db).await;
-            return Err(if error.as_database_error().is_some_and(|e| e.is_unique_violation()) { taken() } else { internal(error) });
+            let _ = sqlx::query("DELETE FROM media WHERE id = ?")
+                .bind(&media_id)
+                .execute(&chat.db)
+                .await;
+            return Err(if error.as_database_error().is_some_and(|e| e.is_unique_violation()) {
+                taken()
+            } else {
+                internal(error)
+            });
         }
     };
     let emoji = emoji_json(&row);
@@ -101,7 +121,6 @@ pub async fn create(State(state): State<Arc<AppState>>, user: AuthUser, Query(qu
     Ok(Json(emoji))
 }
 
-/// `DELETE /api/emojis/{id}`: the maker or an admin takes an emoji away. Its name can be used again.
 pub async fn remove(State(state): State<Arc<AppState>>, user: AuthUser, Path(id): Path<i64>) -> ApiResult<Value> {
     let chat = chat(&state);
     let maker: i64 = sqlx::query_scalar("SELECT created_by FROM emojis WHERE id = ? AND deleted_at IS NULL")
@@ -111,9 +130,17 @@ pub async fn remove(State(state): State<Arc<AppState>>, user: AuthUser, Path(id)
         .map_err(internal)?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "No such emoji."))?;
     if maker != user.id && user.role != "admin" {
-        return Err(ApiError(StatusCode::FORBIDDEN, "Only the person who made it, or an admin, can delete an emoji."));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Only the person who made it, or an admin, can delete an emoji.",
+        ));
     }
-    sqlx::query("UPDATE emojis SET deleted_at = ? WHERE id = ?").bind(now_ms()).bind(id).execute(&chat.db).await.map_err(internal)?;
+    sqlx::query("UPDATE emojis SET deleted_at = ? WHERE id = ?")
+        .bind(now_ms())
+        .bind(id)
+        .execute(&chat.db)
+        .await
+        .map_err(internal)?;
     chat.hub.publish(json!({ "type": "emoji_delete", "id": id }));
     Ok(Json(json!({ "ok": true })))
 }

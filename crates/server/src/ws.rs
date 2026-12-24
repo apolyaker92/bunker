@@ -4,8 +4,11 @@
 //! The session token travels in the first frame, not the URL, so it never shows
 //! up in an address or a log line.
 
-use std::{sync::Arc, time::Duration};
-
+use crate::{
+    AppState, access,
+    accounts::authenticate,
+    hub::{VoiceState, voice_event},
+};
 use axum::{
     extract::{
         State, WebSocketUpgrade,
@@ -14,14 +17,8 @@ use axum::{
     response::Response,
 };
 use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
-
-use crate::{
-    access,
-    accounts::authenticate,
-    chat::{VoiceState, voice_event},
-    AppState,
-};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME_BYTES: usize = 16 * 1024;
@@ -34,16 +31,12 @@ pub async fn upgrade(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgra
 }
 
 async fn send(socket: &mut WebSocket, value: Value) -> bool {
-    socket
-        .send(Message::Text(value.to_string().into()))
-        .await
-        .is_ok()
+    socket.send(Message::Text(value.to_string().into())).await.is_ok()
 }
 
 async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
     let chat = state.chat.clone();
 
-    // The first frame must be {"type":"auth","token":"..."}.
     let first = timeout(AUTH_TIMEOUT, socket.recv()).await;
     let auth = match first {
         Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text)
@@ -56,11 +49,7 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
         None => None,
     };
     let Some(user) = user else {
-        let _ = send(
-            &mut socket,
-            json!({ "type": "error", "message": "unauthorized" }),
-        )
-        .await;
+        let _ = send(&mut socket, json!({ "type": "error", "message": "unauthorized" })).await;
         return;
     };
 
@@ -69,10 +58,10 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
     chat.hub.connect_session(user.id, &user.session);
     let mut visible_voice = Vec::new();
     for event in chat.hub.voice_snapshot() {
-        if let Some(id) = event["channelId"].as_i64() {
-            if access::ensure_read(&chat, &user, id).await.is_ok() {
-                visible_voice.push(event);
-            }
+        if let Some(id) = event["channelId"].as_i64()
+            && access::ensure_read(&chat, &user, id).await.is_ok()
+        {
+            visible_voice.push(event);
         }
     }
     let (online, statuses) = chat.hub.presence_snapshot();
@@ -152,13 +141,10 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                 match event {
                     Ok(sent) => {
                         let event = &sent.event;
-                        // An admin disabling this account ends this connection.
                         if event["type"] == "account_disabled" && event["userId"] == user.id {
                             break;
                         }
-                        // Sessions signed out (a password change or reset, or signing out):
-                        // their connections end too, instead of going on receiving events
-                        // until they next reconnect. Only for this server; never sent on.
+                        // Only for this server: connections of a session that was signed out end too
                         if event["type"] == "sessions_revoked" {
                             if event["userId"] == user.id {
                                 let revoked = match event["only"].as_str() {
@@ -166,7 +152,6 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                                     None => event["keep"].as_str() != Some(user.session.as_str()),
                                 };
                                 if revoked {
-                                    // Signing out needs no telling; a password change elsewhere does.
                                     if event["only"].is_null() {
                                         let _ = send(&mut socket, json!({ "type": "error", "message": "unauthorized" })).await;
                                     }
@@ -176,13 +161,9 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                             continue;
                         }
                         // Voice presence in a server is visible only to its members.
-                        if event["type"] == "voice" {
-                            if let Some(id) = event["channelId"].as_i64() {
-                                if access::ensure_read(&chat, &user, id).await.is_err() { continue; }
-                            }
-                        }
-                        // Events about a private channel or a direct message name who
-                        // may hear them.
+                        if event["type"] == "voice"
+                            && let Some(id) = event["channelId"].as_i64()
+                                && access::ensure_read(&chat, &user, id).await.is_err() { continue; }
                         if event["audience"]
                             .as_array()
                             .is_some_and(|people| !people.iter().any(|id| *id == user.id))
@@ -202,18 +183,18 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
         }
     }
 
-    if chat.hub.disconnect(user.id, &user.session) {
-        // Their last connection is gone: they are offline and out of any call.
-        if chat.hub.set_voice(user.id, None) {
-            chat.hub.publish(crate::chat::voice_left(user.id, "disconnected"));
-        }
+    if chat.hub.disconnect(user.id, &user.session) && chat.hub.set_voice(user.id, None) {
+        chat.hub.publish(crate::hub::voice_left(user.id, "disconnected"));
     }
 }
 
 #[cfg(test)]
 mod revoked_session_tests {
     use super::*;
-    use axum::{body::{Body, to_bytes}, http::Request};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as Frame;
     use tower::ServiceExt;
@@ -221,29 +202,40 @@ mod revoked_session_tests {
     type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
     async fn post(app: &axum::Router, uri: &str, token: Option<&str>, body: Value) -> Value {
-        let mut request = Request::builder().method("POST").uri(uri).header("content-type", "application/json");
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let res = app.clone().oneshot(request.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let res = app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
         assert!(res.status().is_success(), "{uri}: {}", res.status());
         serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap_or(Value::Null)
     }
 
     async fn connect(addr: std::net::SocketAddr, token: &str) -> Client {
-        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws")).await.unwrap();
-        client.send(Frame::Text(json!({"type":"auth","token":token}).to_string().into())).await.unwrap();
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws"))
+            .await
+            .unwrap();
+        client
+            .send(Frame::Text(json!({"type":"auth","token":token}).to_string().into()))
+            .await
+            .unwrap();
         loop {
             let msg = client.next().await.unwrap().unwrap();
-            if let Ok(text) = msg.to_text() {
-                if serde_json::from_str::<Value>(text).is_ok_and(|v| v["type"] == "ready") {
-                    return client;
-                }
+            if let Ok(text) = msg.to_text()
+                && serde_json::from_str::<Value>(text).is_ok_and(|v| v["type"] == "ready")
+            {
+                return client;
             }
         }
     }
 
-    /// What the connection does next: told it is signed out (and closed), closed, or still open.
     async fn outcome(client: &mut Client) -> &'static str {
         loop {
             match tokio::time::timeout(Duration::from_millis(500), client.next()).await {
@@ -251,10 +243,10 @@ mod revoked_session_tests {
                 Ok(None) | Ok(Some(Err(_))) => return "closed",
                 Ok(Some(Ok(Frame::Close(_)))) => return "closed",
                 Ok(Some(Ok(msg))) => {
-                    if let Ok(text) = msg.to_text() {
-                        if serde_json::from_str::<Value>(text).is_ok_and(|v| v["message"] == "unauthorized") {
-                            return "unauthorized";
-                        }
+                    if let Ok(text) = msg.to_text()
+                        && serde_json::from_str::<Value>(text).is_ok_and(|v| v["message"] == "unauthorized")
+                    {
+                        return "unauthorized";
                     }
                 }
             }
@@ -266,9 +258,21 @@ mod revoked_session_tests {
         let db = crate::db::open_memory().await.unwrap();
         let chat = Arc::new(crate::chat::Chat::new(db, "revoke-test".into()));
         let app = crate::router(Arc::new(AppState { chat: chat.clone() }));
-        let first = post(&app, "/api/auth/register", None, json!({"username":"revoker","password":"correct horse battery","inviteCode":"revoke-test"})).await;
+        let first = post(
+            &app,
+            "/api/auth/register",
+            None,
+            json!({"username":"revoker","password":"correct horse battery","inviteCode":"revoke-test"}),
+        )
+        .await;
         let first = first["token"].as_str().unwrap().to_owned();
-        let second = post(&app, "/api/auth/login", None, json!({"username":"revoker","password":"correct horse battery"})).await;
+        let second = post(
+            &app,
+            "/api/auth/login",
+            None,
+            json!({"username":"revoker","password":"correct horse battery"}),
+        )
+        .await;
         let second = second["token"].as_str().unwrap().to_owned();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -278,7 +282,13 @@ mod revoked_session_tests {
 
         let mut here = connect(addr, &first).await;
         let mut elsewhere = connect(addr, &second).await;
-        post(&app, "/api/auth/password", Some(&first), json!({"currentPassword":"correct horse battery","newPassword":"another long password"})).await;
+        post(
+            &app,
+            "/api/auth/password",
+            Some(&first),
+            json!({"currentPassword":"correct horse battery","newPassword":"another long password"}),
+        )
+        .await;
         assert_eq!(outcome(&mut elsewhere).await, "unauthorized");
         assert_eq!(outcome(&mut here).await, "open");
 

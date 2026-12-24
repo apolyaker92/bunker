@@ -1,28 +1,30 @@
 //! Runs the call server, LiveKit, for people who don't want to do that themselves. They only put its program next
 //! to this one. The keys, its settings file and starting it are done here.
 
+use crate::{chat::Chat, settings::Settings};
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
-
 use tokio::{net::TcpStream, sync::Notify, time::timeout};
 
-use crate::{chat::Chat, settings::Settings};
-
-/// How long until the program is started, or looked for, again.
 const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
-const PROGRAM: &str = if cfg!(windows) { "livekit-server.exe" } else { "livekit-server" };
+const PROGRAM: &str = if cfg!(windows) {
+    "livekit-server.exe"
+} else {
+    "livekit-server"
+};
 
 #[derive(Default)]
 pub struct Calls {
     pub changed: Notify,
-    /// Someone may have to leave a call.
     pub check: Notify,
 }
 
-/// Where the program is: next to this one, with the data, or where the system looks for programs.
 pub fn program(chat: &Chat) -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.to_owned()));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let folders = beside.into_iter().chain(chat.data_dir.clone()).chain(std::env::split_paths(&path).filter(|p| p.is_absolute()));
+    let folders = beside
+        .into_iter()
+        .chain(chat.data_dir.clone())
+        .chain(std::env::split_paths(&path).filter(|p| p.is_absolute()));
     folders.map(|f| f.join(PROGRAM)).find(|p| p.is_file())
 }
 
@@ -38,28 +40,39 @@ fn config(s: &Settings) -> Option<String> {
         "keys": { &v.api_key: &v.api_secret },
     });
     if !s.other_computers() || v.public_url.as_ref().is_some_and(|url| url.starts_with("wss:")) {
-        // Behind a proxy, or for this computer only
         all["bind_addresses"] = serde_json::json!(["127.0.0.1"]);
     }
     serde_json::to_string_pretty(&all).ok()
 }
 
-/// Whether a call server answers.
 pub async fn answers(s: &Settings) -> bool {
     let Some(v) = &s.voice else { return false };
-    let url = v.public_url.as_deref().filter(|_| !s.run_livekit).and_then(|u| reqwest::Url::parse(u).ok());
+    let url = v
+        .public_url
+        .as_deref()
+        .filter(|_| !s.run_livekit)
+        .and_then(|u| reqwest::Url::parse(u).ok());
     let (host, port) = match &url {
-        Some(u) => (u.host_str().unwrap_or_default().to_owned(), u.port().unwrap_or(if u.scheme() == "wss" { 443 } else { 80 })),
+        Some(u) => (
+            u.host_str().unwrap_or_default().to_owned(),
+            u.port().unwrap_or(if u.scheme() == "wss" { 443 } else { 80 }),
+        ),
         None => ("127.0.0.1".into(), v.livekit_port),
     };
-    timeout(Duration::from_secs(2), TcpStream::connect((host, port))).await.is_ok_and(|c| c.is_ok())
+    timeout(Duration::from_secs(2), TcpStream::connect((host, port)))
+        .await
+        .is_ok_and(|c| c.is_ok())
 }
 
-/// Keeps the call server running as the settings say, for as long as this is awaited.
 pub async fn keep(chat: Arc<Chat>) {
     loop {
         let settings = chat.settings();
-        let ready = settings.run_livekit.then(|| program(&chat)).flatten().zip(config(&settings)).zip(chat.data_dir.clone());
+        let ready = settings
+            .run_livekit
+            .then(|| program(&chat))
+            .flatten()
+            .zip(config(&settings))
+            .zip(chat.data_dir.clone());
         let mut child = match ready {
             Some(((program, config), dir)) => match start(program, config, dir).await {
                 Ok(child) => Some(child),
@@ -75,7 +88,10 @@ pub async fn keep(chat: Arc<Chat>) {
             match &mut child {
                 Some(c) => {
                     let end = c.wait().await;
-                    eprintln!("the call server stopped ({}). See livekit.log in the data folder.", end.map_or_else(|e| e.to_string(), |s| s.to_string()));
+                    eprintln!(
+                        "the call server stopped ({}). See livekit.log in the data folder.",
+                        end.map_or_else(|e| e.to_string(), |s| s.to_string())
+                    );
                     tokio::time::sleep(AGAIN).await;
                 }
                 // The program may be put there any time
@@ -133,7 +149,12 @@ mod tests {
     #[tokio::test]
     async fn another_setting_does_not_stop_the_looking_after() {
         let mut chat = Chat::new(crate::db::open_memory().await.unwrap(), "invite-code-for-tests".into()).having(|s| {
-            s.voice = Some(crate::voice::VoiceConfig { api_key: "k".into(), api_secret: "s".into(), public_url: None, livekit_port: 7880 });
+            s.voice = Some(crate::voice::VoiceConfig {
+                api_key: "k".into(),
+                api_secret: "s".into(),
+                public_url: None,
+                livekit_port: 7880,
+            });
             s.run_livekit = true;
         });
         if program(&chat).is_some() {
@@ -147,14 +168,15 @@ mod tests {
         tokio::time::sleep(AGAIN / 2).await;
         chat.calls.changed.notify_one();
         tokio::time::sleep(AGAIN).await;
-        // It is no program, but that it is tried shows that someone is still looking
         std::fs::write(dir.join(PROGRAM), "").unwrap();
         let tried = async {
             while !dir.join("livekit.yaml").exists() {
                 tokio::time::sleep(AGAIN).await;
             }
         };
-        timeout(Duration::from_secs(5), tried).await.expect("nobody looks for the program any more");
+        timeout(Duration::from_secs(5), tried)
+            .await
+            .expect("nobody looks for the program any more");
         task.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -165,15 +187,33 @@ mod tests {
             let mut s = Settings::plain("x".into());
             assert!(config(&s).is_none(), "no keys, no calls");
             s.addr = addr.parse().unwrap();
-            s.voice = Some(crate::voice::VoiceConfig { api_key: "k".into(), api_secret: "s: \"quoted\"".into(), public_url: url.map(Into::into), livekit_port: port });
+            s.voice = Some(crate::voice::VoiceConfig {
+                api_key: "k".into(),
+                api_secret: "s: \"quoted\"".into(),
+                public_url: url.map(Into::into),
+                livekit_port: port,
+            });
             let all: serde_json::Value = serde_json::from_str(&config(&s).unwrap()).unwrap();
             assert_eq!(all["keys"]["k"], "s: \"quoted\"");
-            assert_eq!((&all["port"], &all["rtc"]["udp_port"]), (&port.into(), &(port + 2).into()));
-            (all["bind_addresses"].is_array(), all["rtc"]["tcp_port"].as_i64().unwrap(), all["rtc"]["use_external_ip"].as_bool().unwrap())
+            assert_eq!(
+                (&all["port"], &all["rtc"]["udp_port"]),
+                (&port.into(), &(port + 2).into())
+            );
+            (
+                all["bind_addresses"].is_array(),
+                all["rtc"]["tcp_port"].as_i64().unwrap(),
+                all["rtc"]["use_external_ip"].as_bool().unwrap(),
+            )
         };
         assert_eq!(with("127.0.0.1:1", None, 7880), (true, 0, false));
         assert_eq!(with("0.0.0.0:1", None, 17880), (false, 17881, false));
-        assert_eq!(with("127.0.0.1:1", Some("wss://calls.example.com"), 7880), (true, 7881, true));
-        assert_eq!(with("0.0.0.0:1", Some("ws://calls.example.com"), 7880), (false, 7881, true));
+        assert_eq!(
+            with("127.0.0.1:1", Some("wss://calls.example.com"), 7880),
+            (true, 7881, true)
+        );
+        assert_eq!(
+            with("0.0.0.0:1", Some("ws://calls.example.com"), 7880),
+            (false, 7881, true)
+        );
     }
 }

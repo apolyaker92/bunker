@@ -1,9 +1,11 @@
 //! Private groups of channels. Only explicitly selected members may access them.
+
 use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, Chat, chat, internal},
-    db::now_ms,
     AppState,
+    accounts::AuthUser,
+    chat::{Chat, chat},
+    db::now_ms,
+    error::{ApiError, ApiResult, internal},
 };
 use axum::{
     Json,
@@ -30,20 +32,45 @@ pub async fn ring(
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     let channel = crate::access::ensure_read(chat, &user, request.channel_id).await?;
-    if (channel.kind != "voice" && !channel.dm) || chat.hub.voice_of(user.id).is_none_or(|voice| voice.channel_id != request.channel_id) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "Join the voice channel before ringing someone."));
+    if (channel.kind != "voice" && !channel.dm)
+        || chat
+            .hub
+            .voice_of(user.id)
+            .is_none_or(|voice| voice.channel_id != request.channel_id)
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Join the voice channel before ringing someone.",
+        ));
     }
     let target: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE id = ? AND disabled_at IS NULL")
-        .bind(request.user_id).fetch_optional(&chat.db).await.map_err(internal)?;
-    if target.is_none() || request.user_id == user.id || crate::access::audience(chat, request.channel_id).await?.is_some_and(|people| !people.contains(&request.user_id)) {
+        .bind(request.user_id)
+        .fetch_optional(&chat.db)
+        .await
+        .map_err(internal)?;
+    if target.is_none()
+        || request.user_id == user.id
+        || crate::access::audience(chat, request.channel_id)
+            .await?
+            .is_some_and(|people| !people.contains(&request.user_id))
+    {
         return Err(ApiError(StatusCode::NOT_FOUND, "That person cannot join this channel."));
     }
     let minute = std::time::Duration::from_secs(60);
-    if !chat.allow(&format!("ring:{}:{}", user.id, request.user_id), 3, minute) || !chat.allow(&format!("ring:{}", user.id), 10, minute) {
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "You rang a moment ago. Give it a minute."));
+    if !chat.allow(&format!("ring:{}:{}", user.id, request.user_id), 3, minute)
+        || !chat.allow(&format!("ring:{}", user.id), 10, minute)
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "You rang a moment ago. Give it a minute.",
+        ));
     }
-    let name: String = sqlx::query_scalar("SELECT CASE WHEN dm = 1 THEN 'Direct call' ELSE name END FROM channels WHERE id = ?")
-        .bind(request.channel_id).fetch_one(&chat.db).await.map_err(internal)?;
+    let name: String =
+        sqlx::query_scalar("SELECT CASE WHEN dm = 1 THEN 'Direct call' ELSE name END FROM channels WHERE id = ?")
+            .bind(request.channel_id)
+            .fetch_one(&chat.db)
+            .await
+            .map_err(internal)?;
     chat.hub.publish(json!({"type":"voice_ring", "channelId":request.channel_id, "channelName":name, "fromId":user.id, "fromName":user.display_name, "expiresAt":now_ms()+30000, "audience":[request.user_id]}));
     Ok(Json(json!({"ok":true})))
 }
@@ -73,8 +100,7 @@ pub async fn require_owner(chat: &Chat, user: &AuthUser, id: i64) -> Result<(), 
 pub async fn list(State(state): State<Arc<AppState>>, user: AuthUser) -> ApiResult<Value> {
     let chat = chat(&state);
     let rows = sqlx::query("SELECT s.id, s.name, s.owner_id FROM servers s JOIN server_members m ON m.server_id = s.id WHERE m.user_id = ? ORDER BY s.id").bind(user.id).fetch_all(&chat.db).await.map_err(internal)?;
-    // One query for every listed server's members, grouped here: this used
-    // to run one query per server on an app-startup call.
+    // One query for all servers, not one for each
     let member_rows = sqlx::query(
         "SELECT server_id, user_id FROM server_members \
          WHERE server_id IN (SELECT server_id FROM server_members WHERE user_id = ?) \
@@ -113,16 +139,10 @@ pub async fn create(
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     if !chat.allow(&format!("server:{}", user.id), 10, Duration::from_secs(60)) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Try again in a minute.",
-        ));
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Try again in a minute."));
     }
     let name = request.name.trim();
-    if name.is_empty()
-        || name.chars().count() > 64
-        || name.chars().any(char::is_control)
-        || request.members.len() > 200
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) || request.members.len() > 200
     {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -130,31 +150,26 @@ pub async fn create(
         ));
     }
     let mut tx = chat.db.begin().await.map_err(internal)?;
-    let id =
-        sqlx::query("INSERT INTO servers(name,owner_id,created_at) VALUES(?,?,?)")
-            .bind(name)
-            .bind(user.id)
-            .bind(now_ms())
-            .execute(&mut *tx)
-            .await
-            .map_err(internal)?
-            .last_insert_rowid();
+    let id = sqlx::query("INSERT INTO servers(name,owner_id,created_at) VALUES(?,?,?)")
+        .bind(name)
+        .bind(user.id)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?
+        .last_insert_rowid();
     let mut ids = request.members;
     ids.push(user.id);
     ids.sort_unstable();
     ids.dedup();
     for person in &ids {
-        let exists: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id=? AND disabled_at IS NULL")
-                .bind(person)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(internal)?;
+        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id=? AND disabled_at IS NULL")
+            .bind(person)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
         if exists == 0 {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "A selected account is unavailable.",
-            ));
+            return Err(ApiError(StatusCode::BAD_REQUEST, "A selected account is unavailable."));
         }
         sqlx::query("INSERT INTO server_members(server_id,user_id) VALUES(?,?)")
             .bind(id)
@@ -164,8 +179,7 @@ pub async fn create(
             .map_err(internal)?;
     }
     tx.commit().await.map_err(internal)?;
-    chat.hub
-        .publish(json!({"type":"channels_changed","audience":ids}));
+    chat.hub.publish(json!({"type":"channels_changed","audience":ids}));
     Ok(Json(
         json!({"server":{"id":id,"name":name,"ownerId":user.id,"memberIds":ids}}),
     ))
@@ -184,15 +198,22 @@ pub async fn create_channel(
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     require_owner(chat, &user, id).await?;
-    if !crate::chat::valid_channel_name(&request.name)
-        || !matches!(request.kind.as_str(), "text" | "voice")
-    {
+    if !crate::channels::valid_channel_name(&request.name) || !matches!(request.kind.as_str(), "text" | "voice") {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "Use lowercase letters, digits and dashes (up to 32). Choose text or voice.",
         ));
     }
-    let result=sqlx::query("INSERT INTO channels(name,topic,kind,private,created_at,server_id,server_channel_name) VALUES(?,'',?,1,?,?,?)").bind(format!("server-{id}-{}",request.name)).bind(&request.kind).bind(now_ms()).bind(id).bind(&request.name).execute(&chat.db).await;
+    let result = sqlx::query(
+        "INSERT INTO channels(name,topic,kind,private,created_at,server_id,server_channel_name) VALUES(?,'',?,1,?,?,?)",
+    )
+    .bind(format!("server-{id}-{}", request.name))
+    .bind(&request.kind)
+    .bind(now_ms())
+    .bind(id)
+    .bind(&request.name)
+    .execute(&chat.db)
+    .await;
     let channel_id = match result {
         Ok(done) => done.last_insert_rowid(),
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
@@ -204,21 +225,11 @@ pub async fn create_channel(
         Err(e) => return Err(internal(e)),
     };
     let channel = json!({"id":channel_id,"name":request.name,"topic":"","kind":request.kind,"private":true,"serverId":id,"unread":0,"lastMessageId":0});
-    crate::access::publish(
-        chat,
-        channel_id,
-        json!({"type":"channel","channel":channel}),
-    )
-    .await;
+    crate::access::publish(chat, channel_id, json!({"type":"channel","channel":channel})).await;
     Ok(Json(json!({"channel":channel})))
 }
 
-/// Delete a private server atomically. Home is not a server record and cannot be deleted.
-pub async fn delete(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(id): Path<i64>,
-) -> ApiResult<Value> {
+pub async fn delete(State(state): State<Arc<AppState>>, user: AuthUser, Path(id): Path<i64>) -> ApiResult<Value> {
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     require_owner(chat, &user, id).await?;
@@ -243,22 +254,16 @@ pub async fn delete(
     for channel in channels {
         for member in chat.hub.voice_members(channel) {
             chat.hub.set_voice(member, None);
-            chat.hub.publish(json!({"type":"voice_admin","action":"kick","userId":member,"by":user.id,"audience":[member]}));
-            chat.hub.publish(crate::chat::voice_event(member, None));
+            chat.hub.publish(
+                json!({"type":"voice_admin","action":"kick","userId":member,"by":user.id,"audience":[member]}),
+            );
+            chat.hub.publish(crate::hub::voice_event(member, None));
         }
         chat.hub
             .publish(json!({"type":"channel_delete","id":channel,"audience":audience}));
     }
-    chat.hub
-        .publish(json!({"type":"channels_changed","audience":audience}));
-    crate::moderation::audit(
-        chat,
-        user.id,
-        "server_delete",
-        None,
-        &format!("server {id}"),
-    )
-    .await;
+    chat.hub.publish(json!({"type":"channels_changed","audience":audience}));
+    crate::moderation::audit(chat, user.id, "server_delete", None, &format!("server {id}")).await;
     Ok(Json(json!({"ok":true})))
 }
 
@@ -266,7 +271,6 @@ pub async fn delete(
 pub struct AddMembers {
     members: Vec<i64>,
 }
-/// Owners may add existing accounts; this never removes current members.
 pub async fn add_members(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -277,24 +281,17 @@ pub async fn add_members(
     let chat = chat(&state);
     require_owner(chat, &user, id).await?;
     if request.members.is_empty() || request.members.len() > 200 {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Choose between 1 and 200 people.",
-        ));
+        return Err(ApiError(StatusCode::BAD_REQUEST, "Choose between 1 and 200 people."));
     }
     let mut tx = chat.db.begin().await.map_err(internal)?;
     for person in request.members {
-        let enabled: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id=? AND disabled_at IS NULL")
-                .bind(person)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(internal)?;
+        let enabled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id=? AND disabled_at IS NULL")
+            .bind(person)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
         if enabled == 0 {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "A selected account is unavailable.",
-            ));
+            return Err(ApiError(StatusCode::BAD_REQUEST, "A selected account is unavailable."));
         }
         sqlx::query("INSERT OR IGNORE INTO server_members(server_id,user_id) VALUES(?,?)")
             .bind(id)
@@ -303,12 +300,11 @@ pub async fn add_members(
             .await
             .map_err(internal)?;
     }
-    let ids: Vec<i64> =
-        sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id=? ORDER BY user_id")
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(internal)?;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id=? ORDER BY user_id")
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal)?;
     if ids.len() > 201 {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -316,8 +312,7 @@ pub async fn add_members(
         ));
     }
     tx.commit().await.map_err(internal)?;
-    chat.hub
-        .publish(json!({"type":"channels_changed","audience":ids}));
+    chat.hub.publish(json!({"type":"channels_changed","audience":ids}));
     Ok(Json(json!({"memberIds":ids})))
 }
 
@@ -330,10 +325,7 @@ pub async fn remove_member(
     let chat = chat(&state);
     require_owner(chat, &user, id).await?;
     if target == user.id {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "The server owner cannot be removed.",
-        ));
+        return Err(ApiError(StatusCode::BAD_REQUEST, "The server owner cannot be removed."));
     }
     let mut tx = chat.db.begin().await.map_err(internal)?;
     let channels: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels WHERE server_id=?")
@@ -347,12 +339,11 @@ pub async fn remove_member(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-    let ids: Vec<i64> =
-        sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id=? ORDER BY user_id")
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(internal)?;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM server_members WHERE server_id=? ORDER BY user_id")
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     if chat
         .hub
@@ -360,8 +351,9 @@ pub async fn remove_member(
         .is_some_and(|voice| channels.contains(&voice.channel_id))
     {
         chat.hub.set_voice(target, None);
-        chat.hub.publish(json!({"type":"voice_admin","action":"kick","userId":target,"by":user.id,"audience":[target]}));
-        chat.hub.publish(crate::chat::voice_left(target, "kicked"));
+        chat.hub
+            .publish(json!({"type":"voice_admin","action":"kick","userId":target,"by":user.id,"audience":[target]}));
+        chat.hub.publish(crate::hub::voice_left(target, "kicked"));
     }
     chat.calls.check.notify_one();
     for channel in channels {
@@ -370,7 +362,6 @@ pub async fn remove_member(
     }
     let mut audience = ids.clone();
     audience.push(target);
-    chat.hub
-        .publish(json!({"type":"channels_changed","audience":audience}));
+    chat.hub.publish(json!({"type":"channels_changed","audience":audience}));
     Ok(Json(json!({"memberIds":ids})))
 }

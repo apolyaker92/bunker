@@ -1,55 +1,9 @@
-# Hosting for people on the internet
+# Hosting
 
-On your own network, the [setup](../README.md#set-up-a-server) is enough: turn on "Let other computers connect" and send
-people the address from the dashboard.
+## As a service on Linux
 
-Over the internet the traffic has to be encrypted, and the client insists on it. For that you need a domain, and a
-reverse proxy that gets a certificate for it. These steps use [Caddy](https://caddyserver.com), which does that by
-itself. `example.com` stands for your own domain.
-
-These steps have not been tried on a public server yet.
-
-1. Point two names at your server's public address: `chat.example.com` and `calls.example.com`. Skip the second one if
-   you don't want calls.
-
-2. Let these ports through your firewall, and forward them if the server is behind a home router:
-
-   | Port | For |
-   | --- | --- |
-   | 80 and 443, TCP | The certificate, chat and the dashboard |
-   | 7882, UDP | Sound and video in calls |
-   | 7881, TCP | Calls from networks that block UDP |
-
-   Leave 3001 and 7880 closed. Only the proxy needs them.
-
-3. Put this in Caddy's `Caddyfile` and start Caddy on the same computer:
-
-   ```
-   chat.example.com {
-       reverse_proxy localhost:3001
-   }
-   calls.example.com {
-       reverse_proxy localhost:7880
-   }
-   ```
-
-4. Start the chat server and set it up on `http://localhost:3001`. Turn "Let other computers connect" **off**: the proxy
-   is on the same computer. If the server has no screen, open `https://chat.example.com/setup` anywhere and enter the
-   code that the server printed.
-
-5. In the dashboard, open Settings, turn calls on, and enter `wss://calls.example.com` as the address for calls from the
-   internet.
-
-6. Send people `chat.example.com` and a code from Invites.
-
-Keep a copy of the `data` folder somewhere else. It has the accounts, messages, files and settings, including the keys,
-so keep it private.
-
-## Running it as a service
-
-On Linux, systemd can keep the server running, also after a restart. Put `target/release/bunker-server`, and
-`livekit-server` if you want calls, in a folder `bunker` in your home folder. Then save this as
-`~/.config/systemd/user/bunker.service`:
+Build with `cargo build --release -p bunker-server`. Put `target/release/bunker-server` in a folder `bunker` in your
+home folder, with `livekit-server` next to it if you want calls. Save this as `~/.config/systemd/user/bunker.service`:
 
 ```ini
 [Unit]
@@ -65,6 +19,9 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
+`0.0.0.0` lets other computers on your network connect. Behind a proxy on the same computer, as
+[below](#for-people-on-the-internet), write `127.0.0.1:3001` instead.
+
 ```sh
 sudo loginctl enable-linger $USER
 systemctl --user daemon-reload
@@ -72,14 +29,57 @@ systemctl --user enable --now bunker
 journalctl --user -u bunker
 ```
 
-The last command shows the link to set the server up from another computer.
+The last command shows the link for setting the server up.
 
-If the computer has a firewall, let people in. For a home network with addresses like 192.168.1.x and `ufw`:
+If the computer has a firewall, let your network in. With `ufw` and addresses like 192.168.1.x:
 
 ```sh
 sudo ufw allow from 192.168.1.0/24 to any port 3001,7880,7881 proto tcp
 sudo ufw allow from 192.168.1.0/24 to any port 7882 proto udp
 ```
 
-If another program already uses these ports, change the one in `CHAT_ADDR`, and add `LIVEKIT_PORT=17880` to that line.
-Sound and video then use 17881 (TCP) and 17882 (UDP).
+If another program uses these ports, change the one in `CHAT_ADDR` and add `LIVEKIT_PORT=17880` to that line. Sound and
+video then use 17881 (TCP) and 17882 (UDP).
+
+## For people on the internet
+
+> Nobody has tried these steps on a public server yet.
+
+The server itself doesn't encrypt anything. On the internet, put a reverse proxy with a certificate in front of it. The
+client uses `https` for internet addresses, unless someone types `http://` themselves.
+
+These steps use [Caddy](https://caddyserver.com), which gets the certificate by itself, on the same computer as Bunker.
+`example.com` stands for your own domain. Leave out what is about calls if you don't want them.
+
+1. Point `chat.example.com` and `calls.example.com` at your public address.
+
+2. Open these ports in the firewall, and forward them if you are behind a home router. Keep 3001 and 7880 closed: only
+   Caddy needs those.
+
+   | Port | For |
+   | --- | --- |
+   | 80 and 443, TCP | The certificate, chat and the dashboard |
+   | 7882, UDP | Sound and video in calls |
+   | 7881, TCP | Calls from networks that block UDP |
+
+3. Put this in the `Caddyfile` and start Caddy:
+
+   ```
+   chat.example.com {
+       reverse_proxy localhost:3001
+   }
+   calls.example.com {
+       reverse_proxy localhost:7880
+   }
+   ```
+
+4. Make sure Bunker answers only its own computer: "Let other computers connect" is off, or `CHAT_ADDR` is
+   `127.0.0.1:3001`.
+
+5. If the server is new and has no screen, open `https://chat.example.com/setup` and enter the code from its log, the
+   part after `#` in the link.
+
+6. Under **Settings** in the dashboard, turn on calls, and enter `wss://calls.example.com` as the address for calls from
+   the internet.
+
+7. Send people `chat.example.com` and a code from **Invites**.

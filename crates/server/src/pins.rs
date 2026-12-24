@@ -2,8 +2,13 @@
 //! stays when the original is edited, deleted or old enough to be cleared.
 //! Only admins can change anything in it.
 
-use std::sync::Arc;
-
+use crate::{
+    AppState,
+    access::ChannelInfo,
+    accounts::AuthUser,
+    chat::chat,
+    error::{ApiError, ApiResult, internal},
+};
 use axum::{
     Json,
     extract::{Path, State},
@@ -11,15 +16,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::sync::Arc;
 
-use crate::{
-    access::ChannelInfo,
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat, internal},
-    AppState,
-};
-
-/// Refuses anyone but an admin in the pinned channel.
 pub fn ensure_may_touch(channel: &ChannelInfo, user: &AuthUser) -> Result<(), ApiError> {
     if channel.pins && user.role != "admin" {
         return Err(ApiError(
@@ -30,18 +28,10 @@ pub fn ensure_may_touch(channel: &ChannelInfo, user: &AuthUser) -> Result<(), Ap
     Ok(())
 }
 
-/// `POST /api/messages/{id}/pin` (admin). Unpinning is deleting the copy.
-pub async fn pin(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(message_id): Path<i64>,
-) -> ApiResult<Value> {
+pub async fn pin(State(state): State<Arc<AppState>>, user: AuthUser, Path(message_id): Path<i64>) -> ApiResult<Value> {
     let chat = chat(&state);
     if user.role != "admin" {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "Only an admin can pin messages.",
-        ));
+        return Err(ApiError(StatusCode::FORBIDDEN, "Only an admin can pin messages."));
     }
     let source = sqlx::query(
         "SELECT c.private, c.dm, c.pins, c.server_id FROM messages m \
@@ -87,7 +77,6 @@ pub async fn pin(
         return Err(ApiError(StatusCode::CONFLICT, "That is already pinned."));
     }
     let copy = done.last_insert_rowid();
-    // A poll is pinned as it stands.
     for sql in [
         "INSERT INTO polls (message_id, options, multiple) \
          SELECT ?1, options, multiple FROM polls WHERE message_id = ?2",
@@ -102,7 +91,7 @@ pub async fn pin(
             .map_err(internal)?;
     }
     tx.commit().await.map_err(internal)?;
-    let message = crate::chat::load_message(&chat.db, copy).await?;
+    let message = crate::messages::load_message(&chat.db, copy).await?;
     crate::access::publish(chat, pins, json!({ "type": "message", "message": message })).await;
     crate::moderation::audit(chat, user.id, "message_pin", None, &message_id.to_string()).await;
     Ok(Json(message))

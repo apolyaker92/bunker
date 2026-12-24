@@ -5,12 +5,12 @@
 //! someone picks is copied onto this server by their app, so everyone else sees
 //! it without ever contacting Giphy.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::chat,
+    error::{ApiError, ApiResult, internal},
 };
-
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -19,11 +19,10 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
-
-use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat, internal},
-    AppState,
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 const RESULTS: usize = 24;
@@ -34,7 +33,6 @@ const REST: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) struct GiphyConfig {
     base: String,
-    /// In the order to try them.
     keys: Mutex<Vec<String>>,
     resting: Mutex<HashMap<String, Instant>>,
 }
@@ -67,7 +65,10 @@ impl GiphyConfig {
             return self.keys();
         };
         resting.retain(|_, until| *until > Instant::now());
-        self.keys().into_iter().filter(|key| !resting.contains_key(key)).collect()
+        self.keys()
+            .into_iter()
+            .filter(|key| !resting.contains_key(key))
+            .collect()
     }
 
     fn rest_key(&self, key: &str) {
@@ -107,7 +108,6 @@ pub fn allowed_host(url: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric()))
 }
 
-/// One Giphy result in the shape the app uses, or nothing if it is not usable.
 fn map_gif(item: &Value) -> Option<Value> {
     let images = &item["images"];
     let preview = images["fixed_height_small"]["url"]
@@ -127,14 +127,8 @@ fn map_gif(item: &Value) -> Option<Value> {
     }))
 }
 
-/// `GET /api/gifs/config`: whether web search is set up here.
-pub async fn config(
-    Extension(giphy): Extension<Arc<GiphyConfig>>,
-    _user: AuthUser,
-) -> ApiResult<Value> {
-    Ok(Json(
-        json!({ "search": !giphy.keys().is_empty(), "provider": "giphy" }),
-    ))
+pub async fn config(Extension(giphy): Extension<Arc<GiphyConfig>>, _user: AuthUser) -> ApiResult<Value> {
+    Ok(Json(json!({ "search": !giphy.keys().is_empty(), "provider": "giphy" })))
 }
 
 #[derive(Deserialize)]
@@ -142,7 +136,6 @@ pub struct SharedQuery {
     before: Option<i64>,
 }
 
-/// `GET /api/gifs/shared`: GIFs that were sent in chat, newest first.
 pub async fn shared(
     State(state): State<Arc<AppState>>,
     _user: AuthUser,
@@ -186,8 +179,6 @@ pub struct SearchQuery {
     offset: Option<u32>,
 }
 
-/// `GET /api/gifs/search?q=...&offset=...`: Giphy results (trending when there
-/// are no words).
 pub async fn search(
     State(state): State<Arc<AppState>>,
     Extension(giphy): Extension<Arc<GiphyConfig>>,
@@ -201,11 +192,7 @@ pub async fn search(
             "GIF search is not set up. An admin adds a Giphy key to the server.",
         ));
     }
-    if !chat.allow(
-        &format!("gifsearch:{}", user.id),
-        40,
-        Duration::from_secs(60),
-    ) {
+    if !chat.allow(&format!("gifsearch:{}", user.id), 40, Duration::from_secs(60)) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "Searching too fast. Try again in a moment.",
@@ -225,12 +212,7 @@ pub async fn search(
     } else {
         "/v1/gifs/search"
     };
-    let unavailable = || {
-        ApiError(
-            StatusCode::BAD_GATEWAY,
-            "GIF search is not available right now.",
-        )
-    };
+    let unavailable = || ApiError(StatusCode::BAD_GATEWAY, "GIF search is not available right now.");
     let used_up = || {
         ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -255,7 +237,6 @@ pub async fn search(
         let response = request.send().await.map_err(|_| unavailable())?;
         let status = response.status();
         if matches!(status.as_u16(), 429 | 401 | 403) {
-            // Over its hourly limit (or refused): let it rest and use the next key.
             eprintln!("giphy: a key hit its limit or was refused ({status}); trying the next");
             giphy.rest_key(&key);
             continue;

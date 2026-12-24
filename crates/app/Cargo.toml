@@ -6,6 +6,9 @@ license = "MIT"
 rust-version = "1.92"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 cpal = { version = "0.18", features = ["realtime"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

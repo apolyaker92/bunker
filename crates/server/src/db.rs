@@ -1,19 +1,16 @@
-//! SQLite storage for accounts and chat. Only this service opens the database;
-//! clients never touch the file.
-
-use std::{
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+//! The SQLite database.
 
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Opens (creating if needed) the database file and brings the schema up to date.
 pub async fn open(path: &Path) -> Result<SqlitePool, BoxError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -35,7 +32,6 @@ pub async fn open(path: &Path) -> Result<SqlitePool, BoxError> {
     Ok(pool)
 }
 
-/// A throwaway database for tests.
 pub async fn open_memory() -> Result<SqlitePool, BoxError> {
     use std::str::FromStr;
     let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);

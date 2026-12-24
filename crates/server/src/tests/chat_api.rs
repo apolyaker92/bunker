@@ -3,46 +3,164 @@ use super::*;
 #[tokio::test]
 async fn server_owners_can_add_members_after_creation() {
     use serde_json::json;
-    let app=chat_app().await;
-    let (outsider,_)=register(&app,"addadmin").await;
-    let (owner,owner_id)=register(&app,"addowner").await;
-    let (guest,guest_id)=register(&app,"addguest").await;
-    let (_,created)=call(&app,"POST","/api/servers",Some(&owner),Some(json!({"name":"Members","members":[]}))).await;
-    let id=created["server"]["id"].as_i64().unwrap();
-    let channels=format!("/api/servers/{id}/channels");
-    let (_,made)=call(&app,"POST",&channels,Some(&owner),Some(json!({"name":"history","kind":"text"}))).await;
-    let channel=made["channel"]["id"].as_i64().unwrap();
-    let messages=format!("/api/channels/{channel}/messages");
-    assert_eq!(call(&app,"POST",&messages,Some(&owner),Some(json!({"content":"Before you joined"}))).await.0,StatusCode::OK);
-    assert_eq!(call(&app,"GET",&messages,Some(&guest),None).await.0,StatusCode::NOT_FOUND);
-    let path=format!("/api/servers/{id}/members");
-    for token in [&outsider,&guest] {assert_eq!(call(&app,"POST",&path,Some(token),Some(json!({"members":[guest_id]}))).await.0,StatusCode::FORBIDDEN);}
-    assert_eq!(call(&app,"POST",&path,Some(&owner),Some(json!({"members":[guest_id,999999]}))).await.0,StatusCode::BAD_REQUEST);
-    let (_,list)=call(&app,"GET","/api/servers",Some(&guest),None).await;
+    let app = chat_app().await;
+    let (outsider, _) = register(&app, "addadmin").await;
+    let (owner, owner_id) = register(&app, "addowner").await;
+    let (guest, guest_id) = register(&app, "addguest").await;
+    let (_, created) = call(
+        &app,
+        "POST",
+        "/api/servers",
+        Some(&owner),
+        Some(json!({"name":"Members","members":[]})),
+    )
+    .await;
+    let id = created["server"]["id"].as_i64().unwrap();
+    let channels = format!("/api/servers/{id}/channels");
+    let (_, made) = call(
+        &app,
+        "POST",
+        &channels,
+        Some(&owner),
+        Some(json!({"name":"history","kind":"text"})),
+    )
+    .await;
+    let channel = made["channel"]["id"].as_i64().unwrap();
+    let messages = format!("/api/channels/{channel}/messages");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &messages,
+            Some(&owner),
+            Some(json!({"content":"Before you joined"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "GET", &messages, Some(&guest), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let path = format!("/api/servers/{id}/members");
+    for token in [&outsider, &guest] {
+        assert_eq!(
+            call(&app, "POST", &path, Some(token), Some(json!({"members":[guest_id]})))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &path,
+            Some(&owner),
+            Some(json!({"members":[guest_id,999999]}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, list) = call(&app, "GET", "/api/servers", Some(&guest), None).await;
     assert!(list["servers"].as_array().unwrap().is_empty());
-    let (status,added)=call(&app,"POST",&path,Some(&owner),Some(json!({"members":[guest_id,guest_id]}))).await;
-    assert_eq!(status,StatusCode::OK,"{added}");
-    assert_eq!(added["memberIds"].as_array().unwrap().len(),2);
-    let (_,history)=call(&app,"GET",&messages,Some(&guest),None).await;
-    assert_eq!(history["messages"][0]["content"],"Before you joined");
-    assert_eq!(call(&app,"POST",&messages,Some(&guest),Some(json!({"content":"I am here"}))).await.0,StatusCode::OK);
-    assert_eq!(call(&app,"POST",&path,Some(&owner),Some(json!({"members":[]}))).await.0,StatusCode::BAD_REQUEST);
-    assert_eq!(call(&app,"POST",&path,Some(&owner),Some(json!({"members":[guest_id]}))).await.0,StatusCode::OK);
-    let (_,list)=call(&app,"GET","/api/servers",Some(&owner),None).await;
-    assert_eq!(list["servers"][0]["memberIds"].as_array().unwrap().len(),2);
-    let remove=format!("/api/servers/{id}/members/{guest_id}");
-    for token in [&guest,&outsider] {assert_eq!(call(&app,"DELETE",&remove,Some(token),None).await.0,StatusCode::FORBIDDEN);}
-    assert_eq!(call(&app,"DELETE",&format!("/api/servers/{id}/members/{owner_id}"),Some(&owner),None).await.0,StatusCode::BAD_REQUEST);
-    assert_eq!(call(&app,"DELETE",&remove,Some(&owner),None).await.0,StatusCode::OK);
-    assert_eq!(call(&app,"GET",&messages,Some(&guest),None).await.0,StatusCode::NOT_FOUND);
-    assert_eq!(call(&app,"POST",&messages,Some(&guest),Some(json!({"content":"not allowed"}))).await.0,StatusCode::NOT_FOUND);
-    let (_,list)=call(&app,"GET","/api/servers",Some(&guest),None).await;
+    let (status, added) = call(
+        &app,
+        "POST",
+        &path,
+        Some(&owner),
+        Some(json!({"members":[guest_id,guest_id]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    assert_eq!(added["memberIds"].as_array().unwrap().len(), 2);
+    let (_, history) = call(&app, "GET", &messages, Some(&guest), None).await;
+    assert_eq!(history["messages"][0]["content"], "Before you joined");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &messages,
+            Some(&guest),
+            Some(json!({"content":"I am here"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "POST", &path, Some(&owner), Some(json!({"members":[]})))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, "POST", &path, Some(&owner), Some(json!({"members":[guest_id]})))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, list) = call(&app, "GET", "/api/servers", Some(&owner), None).await;
+    assert_eq!(list["servers"][0]["memberIds"].as_array().unwrap().len(), 2);
+    let remove = format!("/api/servers/{id}/members/{guest_id}");
+    for token in [&guest, &outsider] {
+        assert_eq!(
+            call(&app, "DELETE", &remove, Some(token), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/api/servers/{id}/members/{owner_id}"),
+            Some(&owner),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, "DELETE", &remove, Some(&owner), None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "GET", &messages, Some(&guest), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &messages,
+            Some(&guest),
+            Some(json!({"content":"not allowed"}))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, list) = call(&app, "GET", "/api/servers", Some(&guest), None).await;
     assert!(list["servers"].as_array().unwrap().is_empty());
-    let (_,list)=call(&app,"GET","/api/channels",Some(&guest),None).await;
-    assert!(!list["channels"].as_array().unwrap().iter().any(|entry|entry["serverId"]==id));
-    assert_eq!(call(&app,"GET",&messages,Some(&owner),None).await.0,StatusCode::OK);
-    assert_eq!(call(&app,"POST",&path,Some(&owner),Some(json!({"members":[guest_id]}))).await.0,StatusCode::OK);
-    assert_eq!(call(&app,"GET",&messages,Some(&guest),None).await.0,StatusCode::OK);
+    let (_, list) = call(&app, "GET", "/api/channels", Some(&guest), None).await;
+    assert!(
+        !list["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["serverId"] == id)
+    );
+    assert_eq!(call(&app, "GET", &messages, Some(&owner), None).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, "POST", &path, Some(&owner), Some(json!({"members":[guest_id]})))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(call(&app, "GET", &messages, Some(&guest), None).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -64,9 +182,7 @@ async fn private_servers_scope_channels_and_enforce_membership() {
     assert_eq!(status, StatusCode::OK, "{made}");
     let id = made["server"]["id"].as_i64().unwrap();
     assert_eq!(
-        call(&app, "DELETE", "/api/servers/home", Some(&owner), None)
-            .await
-            .0,
+        call(&app, "DELETE", "/api/servers/home", Some(&owner), None).await.0,
         StatusCode::BAD_REQUEST
     );
     let path = format!("/api/servers/{id}/channels");
@@ -117,15 +233,9 @@ async fn private_servers_scope_channels_and_enforce_membership() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        call(
-            &app,
-            "POST",
-            &messages,
-            Some(&outsider),
-            Some(json!({"content":"no"}))
-        )
-        .await
-        .0,
+        call(&app, "POST", &messages, Some(&outsider), Some(json!({"content":"no"})))
+            .await
+            .0,
         StatusCode::NOT_FOUND
     );
     for token in [&owner, &member] {
@@ -137,24 +247,11 @@ async fn private_servers_scope_channels_and_enforce_membership() {
                 .iter()
                 .any(|c| c["id"] == channel && c["name"] == "general")
         );
-        let (_, found) = call(
-            &app,
-            "GET",
-            "/api/search?q=private-secret-phrase",
-            Some(token),
-            None,
-        )
-        .await;
+        let (_, found) = call(&app, "GET", "/api/search?q=private-secret-phrase", Some(token), None).await;
         assert_eq!(found["messages"].as_array().unwrap().len(), 1, "{found}");
     }
     let (_, list) = call(&app, "GET", "/api/channels", Some(&outsider), None).await;
-    assert!(
-        !list["channels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["id"] == channel)
-    );
+    assert!(!list["channels"].as_array().unwrap().iter().any(|c| c["id"] == channel));
     let (_, found) = call(
         &app,
         "GET",
@@ -270,32 +367,21 @@ async fn private_servers_scope_channels_and_enforce_membership() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        call(
-            &app,
-            "DELETE",
-            &format!("/api/channels/{channel}"),
-            Some(&owner),
-            None
-        )
-        .await
-        .0,
+        call(&app, "DELETE", &format!("/api/channels/{channel}"), Some(&owner), None)
+            .await
+            .0,
         StatusCode::OK
     );
-    // Deleting a server requires its owner, and removes its channels atomically.
     let server_path = format!("/api/servers/{id}");
     for token in [&member, &outsider] {
         assert_eq!(
-            call(&app, "DELETE", &server_path, Some(token), None)
-                .await
-                .0,
+            call(&app, "DELETE", &server_path, Some(token), None).await.0,
             StatusCode::FORBIDDEN
         );
     }
     let voice_id = voice["channel"]["id"].as_i64().unwrap();
     assert_eq!(
-        call(&app, "DELETE", &server_path, Some(&owner), None)
-            .await
-            .0,
+        call(&app, "DELETE", &server_path, Some(&owner), None).await.0,
         StatusCode::OK
     );
     let (_, listed) = call(&app, "GET", "/api/servers", Some(&member), None).await;
@@ -328,9 +414,7 @@ async fn private_servers_scope_channels_and_enforce_membership() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        call(&app, "DELETE", "/api/servers/0", Some(&owner), None)
-            .await
-            .0,
+        call(&app, "DELETE", "/api/servers/0", Some(&owner), None).await.0,
         StatusCode::FORBIDDEN
     );
 }
@@ -353,23 +437,13 @@ async fn only_admins_manage_channels_and_voice_channels_hold_no_messages() {
             .await
         }
     };
-    assert_eq!(
-        make(member.clone(), "games", "text").await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        make(member.clone(), "games", "voice").await.0,
-        StatusCode::FORBIDDEN
-    );
+    assert_eq!(make(member.clone(), "games", "text").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(make(member.clone(), "games", "voice").await.0, StatusCode::FORBIDDEN);
     let (status, voice) = make(admin.clone(), "games", "voice").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(voice["kind"], "voice");
-    assert_eq!(
-        make(admin.clone(), "other", "video").await.0,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(make(admin.clone(), "other", "video").await.0, StatusCode::BAD_REQUEST);
 
-    // Voice channels are seeded, listed with their kind, and hold no messages.
     let (_, list) = call(&app, "GET", "/api/channels", Some(&member), None).await;
     let kinds: Vec<_> = list["channels"]
         .as_array()
@@ -392,7 +466,6 @@ async fn only_admins_manage_channels_and_voice_channels_hold_no_messages() {
     let (status, _) = call(&app, "GET", &path, Some(&admin), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Rename and delete are admin only; the last text channel stays.
     let rename = |token: String, id: i64, name: &'static str| {
         let app = app.clone();
         async move {
@@ -407,14 +480,8 @@ async fn only_admins_manage_channels_and_voice_channels_hold_no_messages() {
             .0
         }
     };
-    assert_eq!(
-        rename(member.clone(), voice_id, "arcade").await,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        rename(admin.clone(), voice_id, "arcade").await,
-        StatusCode::OK
-    );
+    assert_eq!(rename(member.clone(), voice_id, "arcade").await, StatusCode::FORBIDDEN);
+    assert_eq!(rename(admin.clone(), voice_id, "arcade").await, StatusCode::OK);
     assert_eq!(
         rename(admin.clone(), voice_id, "Bad Name").await,
         StatusCode::BAD_REQUEST
@@ -428,14 +495,7 @@ async fn only_admins_manage_channels_and_voice_channels_hold_no_messages() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = call(
-        &app,
-        "DELETE",
-        &format!("/api/channels/{voice_id}"),
-        Some(&admin),
-        None,
-    )
-    .await;
+    let (status, _) = call(&app, "DELETE", &format!("/api/channels/{voice_id}"), Some(&admin), None).await;
     assert_eq!(status, StatusCode::OK);
     let general = list["channels"]
         .as_array()
@@ -445,14 +505,7 @@ async fn only_admins_manage_channels_and_voice_channels_hold_no_messages() {
         .unwrap()["id"]
         .as_i64()
         .unwrap();
-    let (status, _) = call(
-        &app,
-        "DELETE",
-        &format!("/api/channels/{general}"),
-        Some(&admin),
-        None,
-    )
-    .await;
+    let (status, _) = call(&app, "DELETE", &format!("/api/channels/{general}"), Some(&admin), None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
@@ -460,16 +513,13 @@ async fn only_admins_manage_channels_and_voice_channels_hold_no_messages() {
 async fn voice_presence_is_tracked_and_cleared() {
     let pool = db::open_memory().await.unwrap();
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
-    let state = chat::VoiceState {
+    let state = hub::VoiceState {
         channel_id: 3,
         muted: true,
         sharing: false,
     };
     assert!(chat.hub.set_voice(7, Some(state)));
-    assert!(
-        !chat.hub.set_voice(7, Some(state)),
-        "no change is not a change"
-    );
+    assert!(!chat.hub.set_voice(7, Some(state)), "no change is not a change");
     assert_eq!(chat.hub.voice_members(3), vec![7]);
     assert_eq!(chat.hub.voice_snapshot().len(), 1);
     assert!(chat.hub.set_voice(7, None));
@@ -480,9 +530,7 @@ async fn voice_presence_is_tracked_and_cleared() {
 async fn direct_messages_private_and_read_only_channels() {
     let pool = db::open_memory().await.unwrap();
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
-    let app = router(Arc::new(AppState {
-        chat: chat.clone(),
-    }));
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
     let (alice, alice_id) = register(&app, "alice").await; // admin
     let (bob, bob_id) = register(&app, "bob").await;
     let (carol, carol_id) = register(&app, "carol").await;
@@ -501,7 +549,6 @@ async fn direct_messages_private_and_read_only_channels() {
         .as_i64()
         .unwrap();
 
-    // A direct message: found again rather than duplicated, and listed for both.
     let (status, dm) = call(
         &app,
         "POST",
@@ -535,12 +582,9 @@ async fn direct_messages_private_and_read_only_channels() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // The live event names its audience: just the two of them.
-    let event: serde_json::Value =
-        serde_json::from_str(events.try_recv().unwrap().text.as_str()).unwrap();
+    let event: serde_json::Value = serde_json::from_str(events.try_recv().unwrap().text.as_str()).unwrap();
     assert_eq!(event["audience"], serde_json::json!([bob_id, carol_id]));
 
-    // Carol reads it; Alice, though an admin, cannot see the channel at all.
     let (status, history) = call(&app, "GET", &path, Some(&carol), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(history["messages"][0]["content"], "secret plans");
@@ -572,38 +616,24 @@ async fn direct_messages_private_and_read_only_channels() {
         .0,
         StatusCode::NOT_FOUND
     );
-    assert!(
-        !channels(alice.clone())
-            .await
-            .iter()
-            .any(|c| c["id"] == dm_id)
-    );
+    assert!(!channels(alice.clone()).await.iter().any(|c| c["id"] == dm_id));
     assert!(
         channels(carol.clone())
             .await
             .iter()
             .any(|c| c["id"] == dm_id && c["peerId"] == bob_id)
     );
-    // Search and the GIF list never leak it.
     let (_, found) = call(&app, "GET", "/api/search?q=secret", Some(&alice), None).await;
     assert!(found["messages"].as_array().unwrap().is_empty());
     let (_, found) = call(&app, "GET", "/api/search?q=secret", Some(&carol), None).await;
     assert_eq!(found["messages"].as_array().unwrap().len(), 1);
-    // A DM cannot be renamed or deleted by an admin.
     assert_eq!(
-        call(
-            &app,
-            "DELETE",
-            &format!("/api/channels/{dm_id}"),
-            Some(&alice),
-            None
-        )
-        .await
-        .0,
+        call(&app, "DELETE", &format!("/api/channels/{dm_id}"), Some(&alice), None)
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
 
-    // A private channel: only the listed people (and admins) see it.
     let (_, secret) = call(
         &app,
         "POST",
@@ -635,24 +665,9 @@ async fn direct_messages_private_and_read_only_channels() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        channels(bob.clone())
-            .await
-            .iter()
-            .any(|c| c["id"] == secret_id)
-    );
-    assert!(
-        !channels(carol.clone())
-            .await
-            .iter()
-            .any(|c| c["id"] == secret_id)
-    );
-    assert!(
-        channels(alice.clone())
-            .await
-            .iter()
-            .any(|c| c["id"] == secret_id)
-    );
+    assert!(channels(bob.clone()).await.iter().any(|c| c["id"] == secret_id));
+    assert!(!channels(carol.clone()).await.iter().any(|c| c["id"] == secret_id));
+    assert!(channels(alice.clone()).await.iter().any(|c| c["id"] == secret_id));
     let spath = format!("/api/channels/{secret_id}/messages");
     assert_eq!(
         call(
@@ -673,7 +688,6 @@ async fn direct_messages_private_and_read_only_channels() {
     let (_, members) = call(&app, "GET", &access, Some(&alice), None).await;
     assert_eq!(members["members"], serde_json::json!([bob_id]));
 
-    // Read-only: only admins post.
     let (status, _) = call(
         &app,
         "PATCH",
@@ -710,7 +724,6 @@ async fn direct_messages_private_and_read_only_channels() {
     );
     let _ = alice_id;
 
-    // Topics: an admin edits them, and the update names the topic.
     let (status, _) = call(
         &app,
         "PATCH",
@@ -721,10 +734,7 @@ async fn direct_messages_private_and_read_only_channels() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let list = channels(bob.clone()).await;
-    assert_eq!(
-        list.iter().find(|c| c["id"] == general).unwrap()["topic"],
-        "Be kind"
-    );
+    assert_eq!(list.iter().find(|c| c["id"] == general).unwrap()["topic"], "Be kind");
 }
 
 #[tokio::test]
@@ -733,9 +743,7 @@ async fn searching_too_fast_is_refused() {
     let (alice, _) = register(&app, "alice").await;
     let mut last = StatusCode::OK;
     for _ in 0..31 {
-        last = call(&app, "GET", "/api/search?q=hello", Some(&alice), None)
-            .await
-            .0;
+        last = call(&app, "GET", "/api/search?q=hello", Some(&alice), None).await.0;
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
@@ -760,31 +768,17 @@ async fn messages_can_be_replied_to_edited_searched_and_seen() {
         let path = path.clone();
         async move { call(&app, "POST", &path, Some(&token), Some(body)).await }
     };
-    let (_, first) = say(
-        alice.clone(),
-        serde_json::json!({ "content": "hello world" }),
-    )
-    .await;
+    let (_, first) = say(alice.clone(), serde_json::json!({ "content": "hello world" })).await;
     let id = first["id"].as_i64().unwrap();
 
-    // A reply carries a preview of the message it answers.
-    let (status, reply) = say(
-        bob.clone(),
-        serde_json::json!({ "content": "hi back", "replyTo": id }),
-    )
-    .await;
+    let (status, reply) = say(bob.clone(), serde_json::json!({ "content": "hi back", "replyTo": id })).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["replyTo"]["id"], id);
     assert_eq!(reply["replyTo"]["content"], "hello world");
     assert_eq!(reply["replyTo"]["author"], "alice");
-    let (status, _) = say(
-        bob.clone(),
-        serde_json::json!({ "content": "x", "replyTo": 9999 }),
-    )
-    .await;
+    let (status, _) = say(bob.clone(), serde_json::json!({ "content": "x", "replyTo": 9999 })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Only the author edits, and the edit is marked.
     let edit = |token: String, text: &'static str| {
         let app = app.clone();
         async move {
@@ -800,31 +794,19 @@ async fn messages_can_be_replied_to_edited_searched_and_seen() {
     };
     assert_eq!(edit(bob.clone(), "hacked").await.0, StatusCode::FORBIDDEN);
     assert_eq!(edit(alice.clone(), "   ").await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        edit(alice.clone(), "hello brave new world").await.0,
-        StatusCode::OK
-    );
+    assert_eq!(edit(alice.clone(), "hello brave new world").await.0, StatusCode::OK);
     let (_, history) = call(&app, "GET", &path, Some(&bob), None).await;
     let shown = history["messages"].as_array().unwrap();
     assert_eq!(shown[0]["content"], "hello brave new world");
     assert!(shown[0]["editedAt"].is_i64());
     assert_eq!(shown[1]["replyTo"]["content"], "hello brave new world");
 
-    // Search finds it by any words, treating % and _ literally.
     let (_, found) = call(&app, "GET", "/api/search?q=brave%20world", Some(&bob), None).await;
     assert_eq!(found["messages"].as_array().unwrap().len(), 1);
     let (_, none) = call(&app, "GET", "/api/search?q=%25", Some(&bob), None).await;
     assert_eq!(none["messages"].as_array().unwrap().len(), 0);
 
-    // A reply to a deleted message says so.
-    call(
-        &app,
-        "DELETE",
-        &format!("/api/messages/{id}"),
-        Some(&alice),
-        None,
-    )
-    .await;
+    call(&app, "DELETE", &format!("/api/messages/{id}"), Some(&alice), None).await;
     let (_, history) = call(&app, "GET", &path, Some(&bob), None).await;
     assert_eq!(history["messages"][0]["replyTo"]["deleted"], true);
 }
@@ -876,25 +858,17 @@ async fn emoji_reactions_toggle_and_show_in_history() {
     );
     assert_eq!(react(bob.clone(), "👍", true).await, StatusCode::OK);
     assert_eq!(react(bob.clone(), "🎉", true).await, StatusCode::OK);
-    // Words and numbers are not emoji.
     assert_eq!(react(bob.clone(), "a", true).await, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        react(bob.clone(), "<b>", true).await,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(react(bob.clone(), "<b>", true).await, StatusCode::BAD_REQUEST);
     assert_eq!(react(bob.clone(), "", true).await, StatusCode::BAD_REQUEST);
 
     let (_, history) = call(&app, "GET", &path, Some(&alice), None).await;
     let reactions = history["messages"][0]["reactions"].as_array().unwrap();
     assert_eq!(reactions.len(), 2);
     assert_eq!(reactions[0]["emoji"], "👍");
-    assert_eq!(
-        reactions[0]["userIds"],
-        serde_json::json!([alice_id, bob_id])
-    );
+    assert_eq!(reactions[0]["userIds"], serde_json::json!([alice_id, bob_id]));
     assert_eq!(reactions[1]["emoji"], "🎉");
 
-    // Removing mine leaves the others'; the last removal drops the emoji.
     assert_eq!(react(alice.clone(), "👍", false).await, StatusCode::OK);
     assert_eq!(react(bob.clone(), "🎉", false).await, StatusCode::OK);
     let (_, history) = call(&app, "GET", &path, Some(&alice), None).await;
@@ -902,7 +876,6 @@ async fn emoji_reactions_toggle_and_show_in_history() {
     assert_eq!(reactions.len(), 1);
     assert_eq!(reactions[0]["userIds"], serde_json::json!([bob_id]));
 
-    // Nothing to react to once a message is deleted, and no stranger messages.
     let (status, _) = call(
         &app,
         "PUT",
@@ -922,15 +895,9 @@ async fn emoji_reactions_toggle_and_show_in_history() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        call(
-            &app,
-            "DELETE",
-            &format!("/api/messages/{id}"),
-            Some(&alice),
-            None
-        )
-        .await
-        .0,
+        call(&app, "DELETE", &format!("/api/messages/{id}"), Some(&alice), None)
+            .await
+            .0,
         StatusCode::OK
     );
     assert_eq!(react(alice, "👍", true).await, StatusCode::NOT_FOUND);
@@ -983,7 +950,6 @@ async fn messages_history_unread_and_delete() {
     let (_, channels) = call(&app, "GET", "/api/channels", Some(&member), None).await;
     assert_eq!(channels["channels"][0]["unread"], 0);
 
-    // Paging: newest two, then the one before.
     let (_, page) = call(&app, "GET", &format!("{path}?limit=2"), Some(&member), None).await;
     let texts: Vec<_> = page["messages"]
         .as_array()
@@ -1005,30 +971,14 @@ async fn messages_history_unread_and_delete() {
     assert_eq!(page["messages"][0]["content"], "one");
     assert_eq!(page["hasMore"], false);
 
-    // A member cannot delete someone else's message; the admin can.
     let target = last;
-    let (status, _) = call(
-        &app,
-        "DELETE",
-        &format!("/api/messages/{target}"),
-        Some(&member),
-        None,
-    )
-    .await;
+    let (status, _) = call(&app, "DELETE", &format!("/api/messages/{target}"), Some(&member), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = call(
-        &app,
-        "DELETE",
-        &format!("/api/messages/{target}"),
-        Some(&admin),
-        None,
-    )
-    .await;
+    let (status, _) = call(&app, "DELETE", &format!("/api/messages/{target}"), Some(&admin), None).await;
     assert_eq!(status, StatusCode::OK);
     let (_, page) = call(&app, "GET", &path, Some(&member), None).await;
     assert_eq!(page["messages"].as_array().unwrap().len(), 2);
 
-    // Members cannot make channels; admins can, with sane names only.
     let make = |token: &'static str, name: &'static str| {
         let app = app.clone();
         async move {
@@ -1068,7 +1018,17 @@ async fn an_event_goes_to_nobody_when_its_audience_is_unknown() {
     let app = router(state.clone());
     let (ann, _) = register(&app, "ann").await;
     let (_, ben) = register(&app, "ben").await;
-    let dm = call(&app, "POST", "/api/dms", Some(&ann), Some(serde_json::json!({ "userId": ben }))).await.1["id"].as_i64().unwrap();
+    let dm = call(
+        &app,
+        "POST",
+        "/api/dms",
+        Some(&ann),
+        Some(serde_json::json!({ "userId": ben })),
+    )
+    .await
+    .1["id"]
+        .as_i64()
+        .unwrap();
     let mut events = state.chat.hub.subscribe();
     let secret = serde_json::json!({ "type": "message", "text": "secret" });
     access::publish(&state.chat, dm, secret.clone()).await;
@@ -1086,13 +1046,38 @@ async fn nobody_reads_what_is_not_written_yet() {
     let (ben, _) = register(&app, "ben").await;
     let general = || async {
         let (_, list) = call(&app, "GET", "/api/channels", Some(&ann), None).await;
-        list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap().clone()
+        list["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "text")
+            .unwrap()
+            .clone()
     };
     let id = general().await["id"].clone();
-    let say = |text: &'static str| call(&app, "POST", Box::leak(format!("/api/channels/{id}/messages").into_boxed_str()), Some(&ben), Some(serde_json::json!({ "content": text })));
+    let say = |text: &'static str| {
+        call(
+            &app,
+            "POST",
+            Box::leak(format!("/api/channels/{id}/messages").into_boxed_str()),
+            Some(&ben),
+            Some(serde_json::json!({ "content": text })),
+        )
+    };
     say("one").await;
     for upto in [1_000_000, 0] {
-        assert_eq!(call(&app, "POST", &format!("/api/channels/{id}/read"), Some(&ann), Some(serde_json::json!({ "messageId": upto }))).await.0, StatusCode::OK);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/channels/{id}/read"),
+                Some(&ann),
+                Some(serde_json::json!({ "messageId": upto }))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
         assert_eq!(general().await["unread"], 0);
     }
     say("two").await;

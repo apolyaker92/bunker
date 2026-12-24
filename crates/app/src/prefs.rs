@@ -4,13 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Which new messages make a sound.
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum Hear {
     #[default]
     All,
-    /// Mentions and direct messages.
     Personal,
     Nothing,
 }
@@ -18,20 +16,16 @@ pub enum Hear {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Prefs {
-    /// Take noise out of the microphone.
     pub noise_filter: bool,
     pub hear: Hear,
-    /// How loud the app's own sounds are. 1 is as they were made.
     pub sounds: f32,
     /// Devices by their id. `None` is what the system uses.
     pub mic: Option<String>,
     pub speakers: Option<String>,
     /// How loud people are in calls, by server and person. Those left out are at 1.
     pub people: BTreeMap<String, f32>,
-    /// Who signed in last, and where.
     pub server: String,
     pub user: String,
-    /// Where this is kept, if it is.
     #[serde(skip)]
     pub file: Option<PathBuf>,
 }
@@ -53,7 +47,6 @@ impl Default for Prefs {
 }
 
 impl Prefs {
-    /// The folder for this in someone's account.
     pub fn usual() -> Option<PathBuf> {
         let var = |name| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
         let base = if cfg!(windows) {
@@ -66,8 +59,14 @@ impl Prefs {
         Some(base?.join("Bunker").join("app.json"))
     }
     pub fn load(file: Option<PathBuf>) -> Self {
-        let read = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok());
-        Self { file, ..read.unwrap_or_default() }
+        let read = file
+            .as_ref()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        Self {
+            file,
+            ..read.unwrap_or_default()
+        }
     }
     pub fn save(&self) {
         let Some(file) = &self.file else { return };

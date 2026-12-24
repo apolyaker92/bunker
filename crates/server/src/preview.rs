@@ -8,13 +8,12 @@
 //! the address that was checked, and redirects are followed by hand with the same
 //! checks.
 
-use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::chat,
+    error::{ApiError, ApiResult},
 };
-
 use axum::{
     Json,
     extract::{Query, State},
@@ -24,11 +23,11 @@ use base64::Engine;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat},
-    AppState,
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 const MAX_PAGE_BYTES: usize = 512 * 1024;
@@ -37,7 +36,6 @@ const MAX_REDIRECTS: usize = 3;
 const CACHE_FOR: Duration = Duration::from_secs(60 * 60);
 const CACHE_MAX: usize = 200;
 
-/// True for an address on the public internet.
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -51,7 +49,6 @@ pub fn is_public(ip: IpAddr) -> bool {
                 || o[0] == 0
                 // 100.64.0.0/10: carrier-grade NAT, which is what Tailscale uses.
                 || (o[0] == 100 && (64..128).contains(&o[1]))
-                // Documentation and benchmarking ranges.
                 || (o[0] == 192 && o[1] == 0 && o[2] == 2)
                 || (o[0] == 198 && o[1] == 51 && o[2] == 100)
                 || (o[0] == 203 && o[1] == 0 && o[2] == 113)
@@ -66,7 +63,6 @@ pub fn is_public(ip: IpAddr) -> bool {
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                // fc00::/7 unique local, fe80::/10 link local, 2001:db8::/32 docs.
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
                 || (first == 0x2001 && v6.segments()[1] == 0x0db8))
@@ -74,7 +70,6 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// Tests may point at a stand-in server on this computer.
 fn allow_private() -> bool {
     cfg!(test) && std::env::var("PREVIEW_TEST_ALLOW_PRIVATE").is_ok()
 }
@@ -106,7 +101,6 @@ struct Fetched {
     url: Url,
 }
 
-/// How long a per-address client (and its connection pool) is reused.
 const CLIENT_FOR: Duration = Duration::from_secs(10 * 60);
 const CLIENT_MAX: usize = 64;
 
@@ -117,11 +111,7 @@ fn clients() -> &'static ClientCache {
     CLIENTS.get_or_init(Default::default)
 }
 
-/// The client pinned to one checked address, built once and reused until
-/// it ages out: building a client (TLS setup, a fresh pool) for every page,
-/// picture and redirect hop was the expensive part of a preview. The pin
-/// itself is unchanged — each hop still resolves and checks its address
-/// first (see `safe_address`), and only then reuses that address's client.
+/// A client that only talks to the address that was checked. It is kept for a while, because making one is slow.
 fn client_for(host: &str, address: SocketAddr) -> Result<reqwest::Client, ApiError> {
     let key = (host.to_owned(), address);
     if let Ok(cache) = clients().lock()
@@ -148,7 +138,6 @@ fn client_for(host: &str, address: SocketAddr) -> Result<reqwest::Client, ApiErr
     Ok(client)
 }
 
-/// A GET that only talks to public addresses, with a size limit.
 async fn fetch(start: &Url, limit: usize, accept: &str) -> Result<Fetched, ApiError> {
     let mut url = start.clone();
     for _ in 0..=MAX_REDIRECTS {
@@ -207,7 +196,6 @@ fn decode_entities(text: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-/// The attributes of one tag, like `property="og:title" content="Hi"`.
 fn attributes(tag: &str) -> HashMap<String, String> {
     let mut found = HashMap::new();
     let bytes = tag.as_bytes();
@@ -217,11 +205,7 @@ fn attributes(tag: &str) -> HashMap<String, String> {
             i += 1;
         }
         let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-        {
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
             i += 1;
         }
         let name = tag[start..i].to_ascii_lowercase();
@@ -268,7 +252,6 @@ pub struct Page {
     pub image: Option<String>,
 }
 
-/// Title, description, site name and picture from a page's `<meta>` tags.
 pub fn read_page(html: &str) -> Page {
     let mut page = Page::default();
     let lower = html.to_ascii_lowercase();
@@ -306,22 +289,18 @@ pub fn read_page(html: &str) -> Page {
         }
     }
     if page.title.is_none() {
-        // The <title> element, when there is no og:title.
-        if let (Some(open), Some(close)) = (lower.find("<title"), lower.find("</title>")) {
-            if let Some(gt) = lower[open..close.max(open)].find('>') {
-                let text = decode_entities(html[open + gt + 1..close].trim());
-                if !text.is_empty() {
-                    page.title = Some(text);
-                }
+        if let (Some(open), Some(close)) = (lower.find("<title"), lower.find("</title>"))
+            && let Some(gt) = lower[open..close.max(open)].find('>')
+        {
+            let text = decode_entities(html[open + gt + 1..close].trim());
+            if !text.is_empty() {
+                page.title = Some(text);
             }
         }
         page.title = page.title.take().or(meta_title);
     }
     page.description = page.description.take().or(meta_description);
-    for value in [&mut page.title, &mut page.description]
-        .into_iter()
-        .flatten()
-    {
+    for value in [&mut page.title, &mut page.description].into_iter().flatten() {
         *value = value.chars().take(300).collect();
     }
     page
@@ -331,10 +310,8 @@ pub fn read_page(html: &str) -> Page {
 /// `MAX_PAGE_BYTES`, so those are never reached.
 fn youtube_oembed(url: &Url) -> Option<Url> {
     let host = url.host_str()?.to_ascii_lowercase();
-    let is_video = matches!(
-        host.as_str(),
-        "youtube.com" | "www.youtube.com" | "m.youtube.com"
-    ) && url.path() == "/watch"
+    let is_video = matches!(host.as_str(), "youtube.com" | "www.youtube.com" | "m.youtube.com")
+        && url.path() == "/watch"
         && url.query_pairs().any(|(key, _)| key == "v");
     if !is_video {
         return None;
@@ -346,7 +323,6 @@ fn youtube_oembed(url: &Url) -> Option<Url> {
     .ok()
 }
 
-/// Title, channel and picture from YouTube's description of a video.
 fn read_oembed(body: &[u8]) -> Option<Page> {
     let found: Value = serde_json::from_slice(body).ok()?;
     let text = |key: &str| found.get(key)?.as_str().map(str::to_owned);
@@ -368,7 +344,6 @@ pub struct PreviewQuery {
     url: String,
 }
 
-/// `GET /api/preview?url=...`: what a link points at.
 pub async fn preview(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -402,19 +377,13 @@ pub async fn preview(
     if read.title.is_none() && read.description.is_none() && read.image.is_none() {
         return Err(refused());
     }
-    // The picture is fetched here too, and sent along inside the answer.
     let mut image = Value::Null;
-    if let Some(address) = read
-        .image
-        .as_deref()
-        .and_then(|href| page_url.join(href).ok())
+    if let Some(address) = read.image.as_deref().and_then(|href| page_url.join(href).ok())
+        && let Ok(found) = fetch(&address, MAX_IMAGE_BYTES, "image/*").await
+        && let Some(mime) = crate::media::sniff(&found.body)
     {
-        if let Ok(found) = fetch(&address, MAX_IMAGE_BYTES, "image/*").await {
-            if let Some(mime) = crate::media::sniff(&found.body) {
-                let data = base64::engine::general_purpose::STANDARD.encode(&found.body);
-                image = json!(format!("data:{mime};base64,{data}"));
-            }
-        }
+        let data = base64::engine::general_purpose::STANDARD.encode(&found.body);
+        image = json!(format!("data:{mime};base64,{data}"));
     }
     let host = page_url.host_str().unwrap_or("").to_owned();
     let value = json!({
@@ -440,15 +409,13 @@ mod tests {
     #[test]
     fn youtube_videos_are_read_from_oembed() {
         let parse = |text: &str| Url::parse(text).unwrap();
-        let address = youtube_oembed(&parse("https://www.youtube.com/watch?v=M7lc1UVf-VE"))
-            .expect("a watch link");
+        let address = youtube_oembed(&parse("https://www.youtube.com/watch?v=M7lc1UVf-VE")).expect("a watch link");
         assert_eq!(address.host_str(), Some("www.youtube.com"));
         assert_eq!(address.path(), "/oembed");
         assert!(
             address
                 .query_pairs()
-                .any(|(key, value)| key == "url"
-                    && value == "https://www.youtube.com/watch?v=M7lc1UVf-VE")
+                .any(|(key, value)| key == "url" && value == "https://www.youtube.com/watch?v=M7lc1UVf-VE")
         );
         for other in [
             "https://www.youtube.com/@somechannel",
@@ -466,10 +433,7 @@ mod tests {
         assert_eq!(page.title.as_deref(), Some("A video"));
         assert_eq!(page.description.as_deref(), Some("A channel"));
         assert_eq!(page.site.as_deref(), Some("YouTube"));
-        assert_eq!(
-            page.image.as_deref(),
-            Some("https://i.ytimg.com/vi/x/hqdefault.jpg")
-        );
+        assert_eq!(page.image.as_deref(), Some("https://i.ytimg.com/vi/x/hqdefault.jpg"));
         assert!(read_oembed(b"Not Found").is_none());
         assert!(read_oembed(br#"{"author_name":"no title"}"#).is_none());
     }

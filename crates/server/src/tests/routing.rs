@@ -28,10 +28,26 @@ async fn only_a_proxy_on_this_computer_is_believed_unasked() {
         from.ip().to_string()
     }
     let seen = |from: [u8; 4], everywhere: bool| async move {
-        let app = Router::new().route("/", get(who)).layer(middleware::from_fn(move |request, next| behind_proxy(everywhere, request, next)));
-        let mut request = Request::builder().uri("/").header("x-forwarded-for", "203.0.113.9").body(Body::empty()).unwrap();
-        request.extensions_mut().insert(ConnectInfo(SocketAddr::from((from, 5))));
-        String::from_utf8(to_bytes(app.oneshot(request).await.unwrap().into_body(), 100).await.unwrap().to_vec()).unwrap()
+        let app = Router::new()
+            .route("/", get(who))
+            .layer(middleware::from_fn(move |request, next| {
+                behind_proxy(everywhere, request, next)
+            }));
+        let mut request = Request::builder()
+            .uri("/")
+            .header("x-forwarded-for", "203.0.113.9")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((from, 5))));
+        String::from_utf8(
+            to_bytes(app.oneshot(request).await.unwrap().into_body(), 100)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
     };
     assert_eq!(seen([127, 0, 0, 1], false).await, "203.0.113.9");
     assert_eq!(seen([192, 168, 1, 5], false).await, "192.168.1.5");
@@ -43,16 +59,30 @@ async fn only_a_proxy_on_this_computer_is_believed_unasked() {
 async fn every_route_needs_a_session() {
     let app = chat_app().await;
     let source = include_str!("../lib.rs");
-    let open = ["/health", "/api/auth/register", "/api/auth/login", "/api/ws", "/api/setup", "/"];
+    let open = [
+        "/health",
+        "/api/auth/register",
+        "/api/auth/login",
+        "/api/ws",
+        "/api/setup",
+        "/",
+    ];
     let mut checked = 0;
     for part in source.split(".route(").skip(1) {
-        let Some(path) = part.split('"').nth(1).filter(|path| path.starts_with('/')) else { continue };
-        // The pages themselves say nothing about the server
+        let Some(path) = part.split('"').nth(1).filter(|path| path.starts_with('/')) else {
+            continue;
+        };
         if open.contains(&path) || path.starts_with("/admin") || path == "/setup" {
             continue;
         }
         let uri = path.replace("{id}", "1").replace("{userId}", "1");
-        for (name, method) in [("get(", "GET"), ("post(", "POST"), ("put(", "PUT"), ("patch(", "PATCH"), ("delete(", "DELETE")] {
+        for (name, method) in [
+            ("get(", "GET"),
+            ("post(", "POST"),
+            ("put(", "PUT"),
+            ("patch(", "PATCH"),
+            ("delete(", "DELETE"),
+        ] {
             if !part.contains(name) {
                 continue;
             }

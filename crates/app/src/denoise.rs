@@ -8,7 +8,6 @@ use rten_tensor::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
-/// 10 ms at 48 000 samples a second.
 pub const HOP: usize = 480;
 const SIZE: usize = 2 * HOP;
 const BINS: usize = HOP + 1;
@@ -18,7 +17,6 @@ pub struct Filter {
     ids: [NodeId; 4],
     pool: Arc<ThreadPool>,
     start: Vec<f32>,
-    /// What the network remembers.
     memory: Option<NdTensor<f32, 1>>,
     window: Vec<f32>,
     heard: Vec<f32>,
@@ -42,7 +40,9 @@ impl Filter {
         start[s.erb_norm_state_size..][..s.spec_norm_init.len()].copy_from_slice(&s.spec_norm_init);
 
         let model = Model::load_static_slice(include_bytes!("../dpdfnet/model.onnx")).map_err(|e| e.to_string())?;
-        let (&[sound, memory], &[clean, after]) = (model.input_ids(), model.output_ids()) else { return Err("the model is not the expected one".into()) };
+        let (&[sound, memory], &[clean, after]) = (model.input_ids(), model.output_ids()) else {
+            return Err("the model is not the expected one".into());
+        };
         // One thread is enough, and it must not wait for a game that uses all the others
         let pool = Arc::new(ThreadPool::with_num_threads(1));
         pool.run(crate::sound::hurry);
@@ -53,7 +53,9 @@ impl Filter {
             pool,
             start,
             memory: None,
-            window: (0..SIZE).map(|i| (FRAC_PI_2 * (PI * (i as f64 + 0.5) / SIZE as f64).sin().powi(2)).sin() as f32).collect(),
+            window: (0..SIZE)
+                .map(|i| (FRAC_PI_2 * (PI * (i as f64 + 0.5) / SIZE as f64).sin().powi(2)).sin() as f32)
+                .collect(),
             heard: vec![],
             said: vec![],
             there: plan.plan_fft_forward(SIZE),
@@ -63,7 +65,6 @@ impl Filter {
         Ok(f)
     }
 
-    /// Forgets what it heard.
     pub fn reset(&mut self) {
         self.memory = Some(NdTensor::from_data([self.start.len()], self.start.clone()));
         self.heard = vec![0.; SIZE];
@@ -78,13 +79,21 @@ impl Filter {
         let mut tones = vec![Complex32::default(); BINS];
         self.there.process(&mut now, &mut tones).map_err(|e| e.to_string())?;
 
-        let input = NdTensor::from_data([1, 1, BINS, 2], tones.iter().flat_map(|c| [c.re, c.im]).collect::<Vec<_>>());
+        let input = NdTensor::from_data(
+            [1, 1, BINS, 2],
+            tones.iter().flat_map(|c| [c.re, c.im]).collect::<Vec<_>>(),
+        );
         let memory = self.memory.take().ok_or("the noise filter has stopped")?;
         let [a, b, c, d] = self.ids;
         let how = RunOptions::default().with_thread_pool(Some(self.pool.clone()));
-        let out = self.model.run(vec![(a, input.into()), (b, memory.into())], &[c, d], Some(how)).map_err(|e| e.to_string())?;
+        let out = self
+            .model
+            .run(vec![(a, input.into()), (b, memory.into())], &[c, d], Some(how))
+            .map_err(|e| e.to_string())?;
         let mut out = out.into_iter();
-        let (Some(clean), Some(memory)) = (out.next(), out.next()) else { return Err("the noise filter gave nothing".into()) };
+        let (Some(clean), Some(memory)) = (out.next(), out.next()) else {
+            return Err("the noise filter gave nothing".into());
+        };
         let clean: NdTensor<f32, 4> = clean.try_into().map_err(|_| "the noise filter gave something else")?;
         self.memory = Some(memory.try_into().map_err(|_| "the noise filter gave something else")?);
 

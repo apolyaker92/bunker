@@ -19,12 +19,10 @@ impl std::fmt::Debug for Key {
     }
 }
 
-/// Where the key is kept.
 #[derive(Clone, Default)]
 pub enum Keep {
     #[default]
     Nowhere,
-    /// The system's place for passwords, under this name.
     System(&'static str),
     #[cfg(test)]
     Here(Arc<std::sync::Mutex<Option<Key>>>),
@@ -86,19 +84,23 @@ fn work(what: impl FnOnce() + Send + 'static) {
     let _ = WORK
         .get_or_init(|| {
             let (out, jobs) = channel::<Job>();
-            let _ = std::thread::Builder::new().name("keep".into()).spawn(move || jobs.iter().for_each(|j| j()));
+            let _ = std::thread::Builder::new()
+                .name("keep".into())
+                .spawn(move || jobs.iter().for_each(|j| j()));
             out
         })
         .send(Box::new(what));
 }
 
-/// Uses the system's real place, under a name of its own.
 #[test]
 #[ignore = "writes to the system's password store"]
 fn the_system_keeps_it() {
     let place = Keep::System("Bunker test, safe to delete");
     let get = || iced::futures::executor::block_on(place.clone().get());
-    let key = |token: &str| Key { server: "http://127.0.0.1:1".into(), token: token.into() };
+    let key = |token: &str| Key {
+        server: "http://127.0.0.1:1".into(),
+        token: token.into(),
+    };
     assert_eq!(get(), None);
     place.put(key("one"));
     assert_eq!(get(), Some(key("one")));

@@ -1,9 +1,12 @@
-//! Admin accountability and gentler discipline than disabling an account: a log of
-//! what admins did, and timeouts (someone can read, but cannot post, speak or
-//! upload until it ends).
+//! The log of what admins did, and timeouts: someone can read, but not post, speak or upload until it ends.
 
-use std::sync::Arc;
-
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::{Chat, chat},
+    db::now_ms,
+    error::{ApiError, ApiResult, internal},
+};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -12,46 +15,26 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
-
-use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, Chat, chat, internal},
-    db::now_ms,
-    AppState,
-};
+use std::sync::Arc;
 
 pub const AUDIT_KEEP_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 const MAX_TIMEOUT_MINUTES: i64 = 28 * 24 * 60;
 
-fn require_admin(user: &AuthUser) -> Result<(), ApiError> {
-    if user.role == "admin" {
-        Ok(())
-    } else {
-        Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "Only an admin can do that.",
-        ))
-    }
-}
-
-/// Writes a line in the admin activity log. A failure to log never blocks the action.
 pub async fn audit(chat: &Chat, actor: i64, action: &str, target: Option<i64>, detail: &str) {
     let detail: String = detail.chars().take(300).collect();
-    let _ = sqlx::query(
-        "INSERT INTO audit_log (actor_id, action, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-    )
-    .bind(actor)
-    .bind(action)
-    .bind(target)
-    .bind(detail)
-    .bind(now_ms())
-    .execute(&chat.db)
-    .await;
+    let _ =
+        sqlx::query("INSERT INTO audit_log (actor_id, action, target_id, detail, created_at) VALUES (?, ?, ?, ?, ?)")
+            .bind(actor)
+            .bind(action)
+            .bind(target)
+            .bind(detail)
+            .bind(now_ms())
+            .execute(&chat.db)
+            .await;
 }
 
-/// Makes the accounts named in `CHAT_OWNERS` owners (permanent admins,
-/// never disabled or timed out) and nobody else. Run at start: nobody can take
-/// one of these names later.
+/// Makes the accounts named in `CHAT_OWNERS` owners, and nobody else. This runs at start; nobody can take one
+/// of these names later.
 pub async fn apply_owners(chat: &Chat) {
     let _ = sqlx::query("UPDATE users SET owner = founder WHERE owner != founder")
         .execute(&chat.db)
@@ -67,7 +50,6 @@ pub async fn apply_owners(chat: &Chat) {
     }
 }
 
-/// Refuses someone who is timed out.
 pub fn ensure_active(user: &AuthUser) -> Result<(), ApiError> {
     if user.timed_out().is_some() {
         Err(ApiError(
@@ -93,7 +75,6 @@ pub async fn is_timed_out(chat: &Chat, user_id: i64) -> bool {
 
 #[derive(Deserialize)]
 pub struct TimeoutRequest {
-    /// How long, in minutes; 0 ends a timeout.
     minutes: i64,
 }
 
@@ -103,27 +84,22 @@ pub struct SetPassword {
     new_password: String,
 }
 
-/// `PUT /api/admin/users/{id}/password` (admin): set a new password for someone who forgot theirs. They are
-/// signed out everywhere and sign in with it (and can change it themselves in Settings). An admin can do this
-/// for ordinary people; only an owner can for another admin; nobody can for an owner or for themselves here
-/// (your own password is changed in Settings, which needs the current one).
+/// Only for people below the caller: owners can do this to admins, admins to members. It signs the person out
+/// everywhere.
 pub async fn set_password(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(target): Path<i64>,
     Json(request): Json<SetPassword>,
 ) -> ApiResult<Value> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let chat = chat(&state);
     if !chat.allow(
         &format!("admin-password:{}", user.id),
         20,
         std::time::Duration::from_secs(60 * 60),
     ) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Slow down. Try again later.",
-        ));
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Slow down. Try again later."));
     }
     if target == user.id {
         return Err(ApiError(
@@ -131,7 +107,7 @@ pub async fn set_password(
             "Change your own password in Settings.",
         ));
     }
-    if !crate::accounts::valid_password(&request.new_password) {
+    if !crate::passwords::valid_password(&request.new_password) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "The new password needs 8 to 128 characters.",
@@ -155,7 +131,7 @@ pub async fn set_password(
             "Only an owner can set an admin's password.",
         ));
     }
-    let hash = crate::accounts::hash_password(request.new_password).await?;
+    let hash = crate::passwords::hash_password(request.new_password).await?;
     sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
         .bind(hash)
         .bind(target)
@@ -179,16 +155,14 @@ pub struct SetDisplayName {
     display_name: String,
 }
 
-/// `PUT /api/admin/users/{id}/display-name` (admin): change the name people see for someone. Same
-/// rules as setting a password: an admin can rename ordinary people, only an owner can rename
-/// another admin, and an owner's name is only changed by them. Everyone sees the new name at once.
+/// The same rules as for a password.
 pub async fn set_display_name(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(target): Path<i64>,
     Json(request): Json<SetDisplayName>,
 ) -> ApiResult<Value> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let chat = chat(&state);
     let name = crate::accounts::clean_display_name(&request.display_name).ok_or(ApiError(
         StatusCode::BAD_REQUEST,
@@ -199,10 +173,7 @@ pub async fn set_display_name(
         30,
         std::time::Duration::from_secs(60 * 60),
     ) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Slow down. Try again later.",
-        ));
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "Slow down. Try again later."));
     }
     let found = sqlx::query("SELECT role, owner, display_name FROM users WHERE id = ?")
         .bind(target)
@@ -218,10 +189,7 @@ pub async fn set_display_name(
             ));
         }
         if found.get::<String, _>("role") == "admin" && !user.owner {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "Only an owner can rename an admin.",
-            ));
+            return Err(ApiError(StatusCode::FORBIDDEN, "Only an owner can rename an admin."));
         }
     }
     let old: String = found.get("display_name");
@@ -236,30 +204,30 @@ pub async fn set_display_name(
         "userId": target,
         "displayName": name,
     }));
-    audit(chat, user.id, "set_display_name", Some(target), &format!("{old} -> {name}")).await;
+    audit(
+        chat,
+        user.id,
+        "set_display_name",
+        Some(target),
+        &format!("{old} -> {name}"),
+    )
+    .await;
     Ok(Json(json!({ "ok": true, "displayName": name })))
 }
 
-/// `PUT /api/users/{id}/timeout` (admin): time someone out, or end it.
 pub async fn set_timeout(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(target): Path<i64>,
     Json(request): Json<TimeoutRequest>,
 ) -> ApiResult<Value> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let chat = chat(&state);
     if target == user.id {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "You cannot time yourself out.",
-        ));
+        return Err(ApiError(StatusCode::BAD_REQUEST, "You cannot time yourself out."));
     }
     if !(0..=MAX_TIMEOUT_MINUTES).contains(&request.minutes) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "A timeout is up to 28 days.",
-        ));
+        return Err(ApiError(StatusCode::BAD_REQUEST, "A timeout is up to 28 days."));
     }
     let found = sqlx::query("SELECT role FROM users WHERE id = ? AND disabled_at IS NULL")
         .bind(target)
@@ -281,14 +249,11 @@ pub async fn set_timeout(
         .await
         .map_err(internal)?;
     if until.is_some() {
-        // They leave any call they are in (their app does the leaving).
         if chat.hub.set_voice(target, None) {
-            chat.hub
-                .publish(crate::chat::voice_left(target, "timed out"));
+            chat.hub.publish(crate::hub::voice_left(target, "timed out"));
         }
         chat.hub.publish(json!({
             "type": "voice_admin", "action": "kick", "userId": target, "by": user.id,
-            // Like the timeout itself, not announced to everyone.
             "audience": [target],
         }));
         chat.calls.check.notify_one();
@@ -296,11 +261,7 @@ pub async fn set_timeout(
     audit(
         chat,
         user.id,
-        if until.is_some() {
-            "timeout"
-        } else {
-            "timeout_end"
-        },
+        if until.is_some() { "timeout" } else { "timeout_end" },
         Some(target),
         &if until.is_some() {
             format!("{} minutes", request.minutes)
@@ -309,7 +270,6 @@ pub async fn set_timeout(
         },
     )
     .await;
-    // Only the admins and the person themselves hear about it.
     let mut people: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE role = 'admin'")
         .fetch_all(&chat.db)
         .await
@@ -326,7 +286,6 @@ pub struct AuditQuery {
     limit: Option<i64>,
 }
 
-/// An action as it reads between who did it and to whom.
 fn in_words(action: &str) -> &str {
     match action {
         "role" => "changed the role of",
@@ -354,13 +313,12 @@ fn in_words(action: &str) -> &str {
     }
 }
 
-/// `GET /api/admin/audit` (admin): what admins have done lately, newest first.
 pub async fn audit_list(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Query(query): Query<AuditQuery>,
 ) -> ApiResult<Value> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let chat = chat(&state);
     let rows = sqlx::query(
         "SELECT l.id, l.action, l.detail, l.created_at, l.actor_id, a.display_name AS actor, \

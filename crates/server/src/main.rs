@@ -5,7 +5,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [] => bunker_server::run().await,
         ["reset-password", username] => bunker_server::reset_password(username).await,
         _ => {
-            println!("bunker-server                             runs the server\nbunker-server reset-password <username>   makes a new password");
+            println!(
+                "bunker-server                             runs the server\nbunker-server reset-password <username>   makes a new password"
+            );
             Ok(())
         }
     }

@@ -22,10 +22,7 @@ async fn profile_pictures_are_checked_stored_and_served() {
             .status()
         }
     };
-    assert_eq!(
-        put(b"not an image at all".to_vec()).await,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(put(b"not an image at all".to_vec()).await, StatusCode::BAD_REQUEST);
     let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     png.extend(std::iter::repeat_n(7u8, 120 * 1024));
     assert_eq!(put(png.clone()).await, StatusCode::OK);
@@ -51,14 +48,7 @@ async fn profile_pictures_are_checked_stored_and_served() {
 
     let (status, _) = call(&app, "DELETE", "/api/users/me/avatar", Some(&token), None).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = call(
-        &app,
-        "GET",
-        &format!("/api/users/{id}/avatar"),
-        Some(&token),
-        None,
-    )
-    .await;
+    let (status, _) = call(&app, "GET", &format!("/api/users/{id}/avatar"), Some(&token), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _) = call(&app, "GET", &format!("/api/users/{id}/avatar"), None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -73,18 +63,11 @@ async fn roles_can_change_but_there_is_always_an_admin_and_disabled_accounts_are
         let app = app.clone();
         async move { call(&app, "PUT", &path, Some(&token), Some(body)).await.0 }
     };
-    // A member cannot promote anyone, including themselves.
     let role = serde_json::json!({ "role": "admin" });
     assert_eq!(
-        put(
-            member.clone(),
-            format!("/api/users/{member_id}/role"),
-            role.clone()
-        )
-        .await,
+        put(member.clone(), format!("/api/users/{member_id}/role"), role.clone()).await,
         StatusCode::FORBIDDEN
     );
-    // The only admin cannot step down.
     assert_eq!(
         put(
             admin.clone(),
@@ -94,7 +77,6 @@ async fn roles_can_change_but_there_is_always_an_admin_and_disabled_accounts_are
         .await,
         StatusCode::BAD_REQUEST
     );
-    // Promote the brother; now he can create channels, and the first can step down.
     assert_eq!(
         put(admin.clone(), format!("/api/users/{member_id}/role"), role).await,
         StatusCode::OK
@@ -127,7 +109,6 @@ async fn roles_can_change_but_there_is_always_an_admin_and_disabled_accounts_are
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Disabling signs a person out and keeps them out; nobody can disable themselves.
     assert_eq!(
         put(
             member.clone(),
@@ -201,24 +182,18 @@ async fn people_can_change_their_username_and_display_name() {
         }
     };
 
-    // Rules: a valid, free name; not someone else's (in any case); nothing empty.
     assert_eq!(
         change(alice.clone(), serde_json::json!({})).await.0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        change(alice.clone(), serde_json::json!({ "username": "x" }))
-            .await
-            .0,
+        change(alice.clone(), serde_json::json!({ "username": "x" })).await.0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        change(
-            alice.clone(),
-            serde_json::json!({ "username": "has space" })
-        )
-        .await
-        .0,
+        change(alice.clone(), serde_json::json!({ "username": "has space" }))
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
@@ -228,13 +203,10 @@ async fn people_can_change_their_username_and_display_name() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        change(alice.clone(), serde_json::json!({ "username": "BOB" }))
-            .await
-            .0,
+        change(alice.clone(), serde_json::json!({ "username": "BOB" })).await.0,
         StatusCode::CONFLICT
     );
 
-    // A real change: new name signs in, old one no longer does, session survives.
     let (status, done) = change(
         alice.clone(),
         serde_json::json!({ "username": "alice.new", "displayName": "Alice N" }),
@@ -258,7 +230,6 @@ async fn people_can_change_their_username_and_display_name() {
         .clone();
     assert_eq!(me_in_list["displayName"], "Alice N");
 
-    // Only the display name, and only a change of capital letters, are fine too.
     assert_eq!(
         change(alice.clone(), serde_json::json!({ "displayName": "Ali" }))
             .await
@@ -266,12 +237,9 @@ async fn people_can_change_their_username_and_display_name() {
         StatusCode::OK
     );
     assert_eq!(
-        change(
-            alice.clone(),
-            serde_json::json!({ "username": "Alice.New" })
-        )
-        .await
-        .0,
+        change(alice.clone(), serde_json::json!({ "username": "Alice.New" }))
+            .await
+            .0,
         StatusCode::OK
     );
     assert_eq!(
@@ -317,10 +285,7 @@ async fn login_logout_and_lockout() {
         assert_eq!(login("wrong password").await.0, StatusCode::UNAUTHORIZED);
     }
     // After 8 failures even the right password waits.
-    assert_eq!(
-        login("correct horse").await.0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    assert_eq!(login("correct horse").await.0, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -388,32 +353,22 @@ async fn changing_your_password_needs_the_old_one_and_signs_out_other_devices() 
         StatusCode::OK
     );
 
-    // This device stays in; the other one is signed out; only the new password works.
     assert_eq!(
-        call(&app, "GET", "/api/auth/me", Some(&first), None)
-            .await
-            .0,
+        call(&app, "GET", "/api/auth/me", Some(&first), None).await.0,
         StatusCode::OK
     );
     assert_eq!(
-        call(&app, "GET", "/api/auth/me", Some(&other), None)
-            .await
-            .0,
+        call(&app, "GET", "/api/auth/me", Some(&other), None).await.0,
         StatusCode::UNAUTHORIZED
     );
     let login = |password: &str| {
         let app = app.clone();
         let body = serde_json::json!({ "username": "alice", "password": password });
-        async move {
-            call(&app, "POST", "/api/auth/login", None, Some(body))
-                .await
-                .0
-        }
+        async move { call(&app, "POST", "/api/auth/login", None, Some(body)).await.0 }
     };
     assert_eq!(login("correct horse").await, StatusCode::UNAUTHORIZED);
     assert_eq!(login("a brand new one").await, StatusCode::OK);
 
-    // Guessing the current password is limited.
     for _ in 0..5 {
         change(first.clone(), "nope nope nope", "another new one").await;
     }
@@ -427,10 +382,12 @@ async fn changing_your_password_needs_the_old_one_and_signs_out_other_devices() 
 async fn one_time_invites_work_once_and_are_not_used_up_by_a_bad_signup() {
     let pool = db::open_memory().await.unwrap();
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
-    sqlx::query("INSERT INTO invites (code_hash, created_at) VALUES (?, 0)").bind(accounts::invite_hash("ABCD-EFGH-IJKL-MNOP")).execute(&chat.db).await.unwrap();
-    let app = router(Arc::new(AppState {
-        chat,
-    }));
+    sqlx::query("INSERT INTO invites (code_hash, created_at) VALUES (?, 0)")
+        .bind(accounts::invite_hash("ABCD-EFGH-IJKL-MNOP"))
+        .execute(&chat.db)
+        .await
+        .unwrap();
+    let app = router(Arc::new(AppState { chat }));
     let attempt = |name: &'static str, password: &'static str, code: &'static str| {
         let app = app.clone();
         async move {
@@ -484,7 +441,6 @@ async fn accounts_need_the_invite_code_and_the_first_is_admin() {
     let (_, me) = call(&app, "GET", "/api/auth/me", Some(&second), None).await;
     assert_eq!(me["user"]["role"], "member");
 
-    // Usernames are unique regardless of case.
     let (status, _) = call(
         &app,
         "POST",
@@ -495,7 +451,6 @@ async fn accounts_need_the_invite_code_and_the_first_is_admin() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // Weak input is refused.
     let (status, _) = call(
         &app,
         "POST",
@@ -510,9 +465,7 @@ async fn accounts_need_the_invite_code_and_the_first_is_admin() {
         "POST",
         "/api/auth/register",
         None,
-        Some(
-            serde_json::json!({ "username": "carol", "password": "short", "inviteCode": CODE }),
-        ),
+        Some(serde_json::json!({ "username": "carol", "password": "short", "inviteCode": CODE })),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -524,7 +477,17 @@ async fn guesses_sent_all_at_once_are_counted_too() {
     register(&app, "ann").await;
     let guess = |password: String| {
         let app = app.clone();
-        async move { call(&app, "POST", "/api/auth/login", None, Some(serde_json::json!({ "username": "ann", "password": password }))).await.0 }
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(serde_json::json!({ "username": "ann", "password": password })),
+            )
+            .await
+            .0
+        }
     };
     // Being right leaves the tries as they were
     for _ in 0..10 {

@@ -7,3 +7,9 @@ members = ["crates/app", "crates/server"]
 opt-level = 2
 [profile.dev.package.bunker]
 opt-level = 1
+
+[workspace.lints.clippy]
+type_complexity = "allow"
+large_enum_variant = "allow"
+too_many_arguments = "allow"
+chunks_exact_to_as_chunks = "allow"

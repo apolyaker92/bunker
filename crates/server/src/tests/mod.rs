@@ -36,11 +36,7 @@ async fn call(
         }
         None => Body::empty(),
     };
-    let response = app
-        .clone()
-        .oneshot(builder.body(body).unwrap())
-        .await
-        .unwrap();
+    let response = app.clone().oneshot(builder.body(body).unwrap()).await.unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
     (
@@ -67,7 +63,6 @@ async fn register(app: &Router, name: &str) -> (String, i64) {
     )
 }
 
-/// A request with raw bytes as the body (uploads).
 async fn raw(
     app: &Router,
     method: &str,
@@ -86,10 +81,7 @@ async fn raw(
         .unwrap();
     let status = response.status();
     let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
-    )
+    (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
 }
 
 fn png(extra: usize) -> Vec<u8> {

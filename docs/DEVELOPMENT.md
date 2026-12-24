@@ -1,0 +1,39 @@
+# Development
+
+`crates/server` is the server, made with axum and SQLite. Start at `lib.rs`, which has every route.
+
+`crates/app` is the client, made with [iced](https://iced.rs):
+
+| Where | What |
+| --- | --- |
+| `main.rs`, `state.rs`, `message.rs` | The app, everything it knows, and everything that can happen |
+| `update.rs`, `update/` | What happens then |
+| `view.rs`, `view/`, `desk/` | What it looks like, and the dashboard |
+| `net.rs` | The chat server. Knows nothing about the interface |
+| `voice.rs`, `sound.rs`, `denoise.rs` | Calls, the microphone and speakers, the noise filter |
+| `art.rs`, `glyphs.rs`, `video.rs` | Everything drawn by hand, and shared screens |
+
+Use `--workspace` when you build or test. Building one crate at a time makes Cargo rebuild the libraries they share.
+
+## Tests
+
+```powershell
+cargo test --workspace
+```
+
+This needs nothing else. The client's tests start a real server and use the real interface.
+
+Real calls need LiveKit. Start it with `livekit-server --config deploy/livekit.dev.yaml`, whose key is public, so never
+use that file for a real server. The tests open the microphone for a moment, alone in a room.
+
+```powershell
+cargo test --workspace -- --ignored --test-threads=1 voice::tests a_real_call nobody_stays
+```
+
+The other ignored tests ask Giphy for a GIF, or draw the interface to files. For those, set `CHAT_LOOK` to a folder and
+`ICED_TEST_BACKEND` to `tiny-skia`.
+
+## Trying things alone
+
+`bunker --shot <view> <file>` saves a picture of a view, and `bunker --guest <seconds> share` joins a call as somebody
+to talk to. The top of `main.rs` explains both.

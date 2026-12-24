@@ -1,8 +1,12 @@
 //! Polls. The question is the message's text, so an app that does not know
 //! about polls still shows it; the choices and votes hang off the message.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
-
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::chat,
+    error::{ApiError, ApiResult, internal},
+};
 use axum::{
     Json,
     extract::{Path, State},
@@ -11,12 +15,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
-
-use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat, internal},
-    AppState,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 const MAX_CHOICES: usize = 10;
 const MAX_CHOICE_CHARS: usize = 100;
@@ -29,13 +28,8 @@ pub struct NewPoll {
 }
 
 impl NewPoll {
-    /// The choices, trimmed, or why they cannot be used.
     pub fn choices(&self) -> Result<Vec<String>, ApiError> {
-        let choices: Vec<String> = self
-            .options
-            .iter()
-            .map(|choice| choice.trim().to_owned())
-            .collect();
+        let choices: Vec<String> = self.options.iter().map(|choice| choice.trim().to_owned()).collect();
         let fine = (2..=MAX_CHOICES).contains(&choices.len())
             && choices.iter().all(|choice| {
                 !choice.is_empty()
@@ -60,15 +54,13 @@ impl NewPoll {
     }
 }
 
-/// Adds `poll` to each message that has one.
 pub async fn attach(db: &SqlitePool, messages: &mut [Value]) -> Result<(), ApiError> {
     let ids: Vec<i64> = messages.iter().filter_map(|m| m["id"].as_i64()).collect();
     if ids.is_empty() {
         return Ok(());
     }
     let marks = vec!["?"; ids.len()].join(",");
-    let polls_sql =
-        format!("SELECT message_id, options, multiple FROM polls WHERE message_id IN ({marks})");
+    let polls_sql = format!("SELECT message_id, options, multiple FROM polls WHERE message_id IN ({marks})");
     let mut query = sqlx::query(&polls_sql);
     for id in &ids {
         query = query.bind(id);
@@ -95,8 +87,7 @@ pub async fn attach(db: &SqlitePool, messages: &mut [Value]) -> Result<(), ApiEr
     let mut found: HashMap<i64, Value> = HashMap::new();
     for row in polls {
         let id: i64 = row.get("message_id");
-        let choices: Vec<String> =
-            serde_json::from_str(&row.get::<String, _>("options")).unwrap_or_default();
+        let choices: Vec<String> = serde_json::from_str(&row.get::<String, _>("options")).unwrap_or_default();
         let options: Vec<Value> = choices
             .into_iter()
             .enumerate()
@@ -124,7 +115,6 @@ pub struct Vote {
     on: bool,
 }
 
-/// `PUT /api/messages/{id}/vote`: cast or take back my vote.
 pub async fn vote(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -134,10 +124,7 @@ pub async fn vote(
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     if !chat.allow(&format!("vote:{}", user.id), 30, Duration::from_secs(10)) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "You are voting too fast.",
-        ));
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "You are voting too fast."));
     }
     let found = sqlx::query(
         "SELECT m.channel_id, p.options, p.multiple FROM polls p \
@@ -151,8 +138,7 @@ pub async fn vote(
     let channel_id: i64 = found.get("channel_id");
     let channel = crate::access::ensure_read(chat, &user, channel_id).await?;
     crate::pins::ensure_may_touch(&channel, &user)?;
-    let choices: Vec<String> =
-        serde_json::from_str(&found.get::<String, _>("options")).unwrap_or_default();
+    let choices: Vec<String> = serde_json::from_str(&found.get::<String, _>("options")).unwrap_or_default();
     if request.option < 0 || request.option as usize >= choices.len() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "No such choice."));
     }
@@ -166,9 +152,7 @@ pub async fn vote(
                 .await
                 .map_err(internal)?;
         }
-        sqlx::query(
-            "INSERT OR IGNORE INTO poll_votes (message_id, choice, user_id) VALUES (?, ?, ?)",
-        )
+        sqlx::query("INSERT OR IGNORE INTO poll_votes (message_id, choice, user_id) VALUES (?, ?, ?)")
     } else {
         sqlx::query("DELETE FROM poll_votes WHERE message_id = ? AND choice = ? AND user_id = ?")
     }

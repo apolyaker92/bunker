@@ -1,12 +1,10 @@
 //! Removes for good what people deleted a day ago, and messages older than the `retentionDays` setting (0 keeps
 //! them), together with the files only they used. Stickers and profile pictures are not touched.
 
-use std::{path::Path, sync::Arc, time::Duration};
-
+use crate::chat::Chat;
 use serde_json::json;
 use sqlx::Row;
-
-use crate::chat::Chat;
+use std::{path::Path, sync::Arc, time::Duration};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -16,7 +14,6 @@ pub struct Purged {
     pub files: u64,
 }
 
-/// Deletes what is older than the retention period, as of `now` (milliseconds).
 pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
     // Housekeeping with its own clocks runs even when chat is kept forever:
     // log tables, expired sessions, partial uploads, what people deleted.
@@ -33,9 +30,12 @@ pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
         .execute(&chat.db)
         .await?;
     remove_stale_partial_uploads(&chat.media_dir).await;
-    let deleted = sqlx::query("DELETE FROM messages WHERE deleted_at < ?").bind(now - DAY_MS).execute(&chat.db).await?.rows_affected();
+    let deleted = sqlx::query("DELETE FROM messages WHERE deleted_at < ?")
+        .bind(now - DAY_MS)
+        .execute(&chat.db)
+        .await?
+        .rows_affected();
     let days = chat.settings().retention_days;
-    // The start of time when everything is kept
     let cutoff = if days > 0 { now - days * DAY_MS } else { 0 };
 
     // Reactions go with their messages (ON DELETE CASCADE).
@@ -44,10 +44,10 @@ pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
         "DELETE FROM messages WHERE created_at < ? AND (deleted_at IS NOT NULL \
          OR channel_id NOT IN (SELECT id FROM channels WHERE pins = 1))",
     )
-        .bind(cutoff)
-        .execute(&chat.db)
-        .await?
-        .rows_affected();
+    .bind(cutoff)
+    .execute(&chat.db)
+    .await?
+    .rows_affected();
 
     // Attachments that no remaining message uses (a picture someone sent again
     // recently stays). One from today may be in a message that is still being written.
@@ -72,11 +72,12 @@ pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
         files += 1;
     }
     if messages > 0 {
-        // Open apps drop what they were still showing from before this time.
-        chat.hub
-            .publish(json!({ "type": "purge", "before": cutoff }));
+        chat.hub.publish(json!({ "type": "purge", "before": cutoff }));
     }
-    Ok(Purged { messages: messages + deleted, files })
+    Ok(Purged {
+        messages: messages + deleted,
+        files,
+    })
 }
 
 /// Uploads that never finished (the app closed mid-way) leave a `.part` file.
@@ -102,8 +103,6 @@ async fn remove_stale_partial_uploads(dir: &Path) {
     }
 }
 
-/// Runs the clean-up shortly after start and then every few hours. The
-/// loop runs even when messages are kept forever, because the rest has its own clocks.
 pub fn spawn(chat: Arc<Chat>) {
     if chat.settings().retention_days <= 0 {
         println!("retention: off, chat is kept forever (housekeeping still runs)");
@@ -117,10 +116,9 @@ pub fn spawn(chat: Arc<Chat>) {
         tokio::time::sleep(Duration::from_secs(30)).await;
         loop {
             match purge(&chat, crate::db::now_ms()).await {
-                Ok(done) if done.messages + done.files > 0 => println!(
-                    "retention: deleted {} messages and {} files",
-                    done.messages, done.files
-                ),
+                Ok(done) if done.messages + done.files > 0 => {
+                    println!("retention: deleted {} messages and {} files", done.messages, done.files)
+                }
                 Ok(_) => {}
                 Err(error) => eprintln!("retention failed: {error}"),
             }

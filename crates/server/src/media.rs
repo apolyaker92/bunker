@@ -1,16 +1,16 @@
-//! Pictures in chat: image and GIF attachments, stickers anyone can make, and
-//! emoji reactions on messages.
-//!
-//! Chat attachments are stored as files in the media folder; sticker pictures are
-//! stored in the database. Uploads are only served to signed-in people. The type of
-//! every upload is decided from its first bytes, never from what the sender says
-//! it is.
+//! Attachments. They are files in the media folder, and only people who can see where one was posted get it.
+//! A file's type comes from its first bytes, never from what the sender says it is.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
-
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::chat,
+    db::now_ms,
+    error::{ApiError, ApiResult, internal},
+};
 use axum::{
     Json,
-    body::{Body, Bytes},
+    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -19,22 +19,9 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
+use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat, internal},
-    db::now_ms,
-    AppState,
-};
-
-pub const MAX_STICKER_BYTES: usize = 512 * 1024;
-/// Body limits leave room for the request's own framing.
-pub const STICKER_BODY_LIMIT: usize = MAX_STICKER_BYTES + 4096;
-const MAX_STICKERS_PER_PERSON: i64 = 40;
-const MAX_REACTIONS_PER_MESSAGE: i64 = 20;
-
-/// The picture type from its first bytes: PNG, JPEG, WebP or GIF.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
         Some("image/png")
@@ -49,10 +36,8 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Audio and video the app can play in place, from the first bytes.
 pub fn sniff_av(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        // M4A is audio; every other MP4-family file is treated as video.
         return Some(if &bytes[8..12] == b"M4A " {
             "audio/mp4"
         } else {
@@ -63,9 +48,7 @@ pub fn sniff_av(bytes: &[u8]) -> Option<&'static str> {
         Some("video/webm")
     } else if bytes.starts_with(b"OggS") {
         Some("audio/ogg")
-    } else if bytes.starts_with(b"ID3")
-        || (bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0)
-    {
+    } else if bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0) {
         Some("audio/mpeg")
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
         Some("audio/wav")
@@ -79,13 +62,7 @@ pub fn sniff_av(bytes: &[u8]) -> Option<&'static str> {
 fn is_av(mime: &str) -> bool {
     matches!(
         mime,
-        "video/mp4"
-            | "video/webm"
-            | "audio/mp4"
-            | "audio/mpeg"
-            | "audio/ogg"
-            | "audio/wav"
-            | "audio/flac"
+        "video/mp4" | "video/webm" | "audio/mp4" | "audio/mpeg" | "audio/ogg" | "audio/wav" | "audio/flac"
     )
 }
 
@@ -98,7 +75,6 @@ fn parse_range(value: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
         return Some(Err(()));
     }
     let range = if from.is_empty() {
-        // The last n bytes.
         let n: u64 = to.parse().ok()?;
         if n == 0 {
             return Some(Err(()));
@@ -126,11 +102,8 @@ fn new_media_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn too_fast() -> ApiError {
-    ApiError(
-        StatusCode::TOO_MANY_REQUESTS,
-        "Slow down. Try again in a minute.",
-    )
+pub(crate) fn too_fast() -> ApiError {
+    ApiError(StatusCode::TOO_MANY_REQUESTS, "Slow down. Try again in a minute.")
 }
 
 pub(crate) async fn store(
@@ -160,19 +133,18 @@ pub(crate) async fn store(
 
 #[derive(Deserialize)]
 pub struct UploadQuery {
-    /// The file's own name, shown on the download card.
     name: Option<String>,
 }
 
 /// An upload that is not done. Dropping it removes what there is of it, also when the sender hung up.
 struct Part(std::path::PathBuf);
+
 impl Drop for Part {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-/// A name that is safe to show and to put in a header.
 pub(crate) fn clean_file_name(raw: Option<&str>) -> String {
     let last = raw.unwrap_or("").rsplit(['/', '\\']).next().unwrap_or("");
     let name: String = last
@@ -188,9 +160,7 @@ pub(crate) fn clean_file_name(raw: Option<&str>) -> String {
     }
 }
 
-/// `POST /api/media`: any file, as the raw request body, with no size limit
-/// (unless the server sets one). It is written to disk as it arrives, so even a
-/// huge file never sits in memory.
+/// The body is written to disk as it arrives, so a huge file never sits in memory.
 pub async fn upload(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -212,9 +182,7 @@ pub async fn upload(
             "The server could not store that file. It may be out of space.",
         )
     };
-    tokio::fs::create_dir_all(&chat.media_dir)
-        .await
-        .map_err(storage)?;
+    tokio::fs::create_dir_all(&chat.media_dir).await.map_err(storage)?;
     crate::burst::ensure_open(chat).await?;
     // Admins' uploads are logged but do not count toward the surge.
     let mut counted = crate::burst::Counted::start(chat, user.role != "admin").await?;
@@ -232,7 +200,10 @@ pub async fn upload(
         size += chunk.len() as u64;
         let surge = chat.settings().burst_bytes;
         if limit.is_some_and(|limit| size > limit) || (user.role != "admin" && surge > 0 && size >= surge) {
-            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "That file is bigger than this server allows."));
+            return Err(ApiError(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "That file is bigger than this server allows.",
+            ));
         }
         if surge > 0 && counted.add(chunk.len()) >= surge {
             crate::burst::trip(chat, &crate::burst::burst_reason(chat)).await;
@@ -245,11 +216,12 @@ pub async fn upload(
     if size == 0 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "That file is empty."));
     }
-    // Pictures are recognised by their first bytes; everything else is just a file.
     let mime = sniff(&head)
         .or_else(|| sniff_av(&head))
         .unwrap_or("application/octet-stream");
-    tokio::fs::rename(&part.0, chat.media_dir.join(&id)).await.map_err(storage)?;
+    tokio::fs::rename(&part.0, chat.media_dir.join(&id))
+        .await
+        .map_err(storage)?;
     sqlx::query(
         "INSERT INTO media (id, kind, mime, size, data, created_by, created_at, on_disk, name) \
          VALUES (?, 'attachment', ?, ?, x'', ?, ?, 1, ?)",
@@ -270,27 +242,20 @@ pub async fn upload(
         internal(error)
     })?;
     crate::burst::record_upload(chat, &user, &name, size, counted).await;
-    Ok(Json(
-        json!({ "id": id, "mime": mime, "size": size, "name": name }),
-    ))
+    Ok(Json(json!({ "id": id, "mime": mime, "size": size, "name": name })))
 }
 
-/// Percent-encodes a name for `filename*=UTF-8''...`.
 fn encode_name(name: &str) -> String {
     name.bytes()
         .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (byte as char).to_string()
-            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (byte as char).to_string(),
             other => format!("%{other:02X}"),
         })
         .collect()
 }
 
-/// `GET /api/media/{id}`: the file itself, for those who can see where it was posted. Pictures, and audio and video the app
-/// plays in place (with `Range` support, so seeking works), are shown inline;
-/// anything else is always a download, never opened by the app. Cached for good,
-/// since a file never changes under its id.
+/// Only pictures, audio and video are shown inline. Anything else is a download, so that a page someone sent
+/// never opens with the server's address. A file never changes, so it is cached for good.
 pub async fn fetch(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -305,14 +270,12 @@ pub async fn fetch(
     if !crate::access::may_open(chat, &user, &id).await? {
         return Err(missing());
     }
-    let row = sqlx::query(
-        "SELECT mime, on_disk, name, size FROM media WHERE id = ?",
-    )
-    .bind(&id)
-    .fetch_optional(&chat.db)
-    .await
-    .map_err(internal)?
-    .ok_or_else(missing)?;
+    let row = sqlx::query("SELECT mime, on_disk, name, size FROM media WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&chat.db)
+        .await
+        .map_err(internal)?
+        .ok_or_else(missing)?;
     let mime = row.get::<String, _>("mime");
     let is_picture = mime.starts_with("image/");
     let playable = is_av(&mime);
@@ -373,10 +336,7 @@ pub async fn fetch(
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, disposition)
-        .header(
-            header::CACHE_CONTROL,
-            "private, max-age=31536000, immutable",
-        )
+        .header(header::CACHE_CONTROL, "private, max-age=31536000, immutable")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_LENGTH, length.to_string());
     if playable {
@@ -399,7 +359,10 @@ pub async fn fetch(
                 .await
                 .map_err(|_| missing())?;
         }
-        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024))
+        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+            file.take(length),
+            64 * 1024,
+        ))
     } else {
         let data = sqlx::query("SELECT data FROM media WHERE id = ?")
             .bind(&id)
@@ -411,342 +374,4 @@ pub async fn fetch(
         Body::from(data[(first as usize).min(end)..end].to_vec())
     };
     builder.body(body).map_err(|_| missing())
-}
-
-// --------------------------------------------------------------- stickers
-
-fn sticker_json(row: &sqlx::sqlite::SqliteRow) -> Value {
-    json!({
-        "id": row.get::<i64, _>("id"),
-        "name": row.get::<String, _>("name"),
-        "mediaId": row.get::<String, _>("media_id"),
-        "createdBy": row.get::<i64, _>("created_by"),
-    })
-}
-
-const STICKER_SELECT: &str = "SELECT id, name, media_id, created_by FROM stickers";
-
-/// `GET /api/stickers`: every sticker anyone made, newest last.
-pub async fn list_stickers(
-    State(state): State<Arc<AppState>>,
-    _user: AuthUser,
-) -> ApiResult<Value> {
-    let chat = chat(&state);
-    let rows = sqlx::query(&format!(
-        "{STICKER_SELECT} WHERE deleted_at IS NULL ORDER BY id"
-    ))
-    .fetch_all(&chat.db)
-    .await
-    .map_err(internal)?;
-    let stickers: Vec<_> = rows.iter().map(sticker_json).collect();
-    Ok(Json(json!({ "stickers": stickers })))
-}
-
-#[derive(Deserialize)]
-pub struct StickerQuery {
-    name: String,
-}
-
-/// `POST /api/stickers?name=...`: make a sticker from the picture in the body.
-/// Anyone can; each person can have a limited number.
-pub async fn create_sticker(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Query(query): Query<StickerQuery>,
-    body: Bytes,
-) -> ApiResult<Value> {
-    let chat = chat(&state);
-    let name = query.name.trim();
-    if name.is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "A sticker name is 1 to 32 characters.",
-        ));
-    }
-    if body.len() > MAX_STICKER_BYTES {
-        return Err(ApiError(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "That sticker is too big. 512 KB at most.",
-        ));
-    }
-    let Some(mime) = sniff(&body) else {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Use a PNG, JPEG, WebP or GIF picture.",
-        ));
-    };
-    if !chat.allow(&format!("sticker:{}", user.id), 10, Duration::from_secs(60)) {
-        return Err(too_fast());
-    }
-    let mine = sqlx::query(
-        "SELECT COUNT(*) AS n FROM stickers WHERE created_by = ? AND deleted_at IS NULL",
-    )
-    .bind(user.id)
-    .fetch_one(&chat.db)
-    .await
-    .map_err(internal)?
-    .get::<i64, _>("n");
-    if mine >= MAX_STICKERS_PER_PERSON && user.role != "admin" {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "You have made as many stickers as you can. Delete one first.",
-        ));
-    }
-    let media_id = store(&chat.db, "sticker", mime, &body, user.id).await?;
-    let done = sqlx::query(
-        "INSERT INTO stickers (name, media_id, created_by, created_at) VALUES (?, ?, ?, ?)",
-    )
-    .bind(name)
-    .bind(&media_id)
-    .bind(user.id)
-    .bind(now_ms())
-    .execute(&chat.db)
-    .await
-    .map_err(internal)?;
-    let row = sqlx::query(&format!("{STICKER_SELECT} WHERE id = ?"))
-        .bind(done.last_insert_rowid())
-        .fetch_one(&chat.db)
-        .await
-        .map_err(internal)?;
-    let sticker = sticker_json(&row);
-    chat.hub
-        .publish(json!({ "type": "sticker", "sticker": sticker }));
-    Ok(Json(sticker))
-}
-
-/// `DELETE /api/stickers/{id}`: the maker or an admin takes a sticker out of the
-/// picker. Messages that already used it keep showing it.
-pub async fn delete_sticker(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(id): Path<i64>,
-) -> ApiResult<Value> {
-    let chat = chat(&state);
-    let found = sqlx::query("SELECT created_by FROM stickers WHERE id = ? AND deleted_at IS NULL")
-        .bind(id)
-        .fetch_optional(&chat.db)
-        .await
-        .map_err(internal)?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "No such sticker."))?;
-    if found.get::<i64, _>("created_by") != user.id && user.role != "admin" {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "Only the person who made it, or an admin, can delete a sticker.",
-        ));
-    }
-    sqlx::query("UPDATE stickers SET deleted_at = ? WHERE id = ?")
-        .bind(now_ms())
-        .bind(id)
-        .execute(&chat.db)
-        .await
-        .map_err(internal)?;
-    chat.hub
-        .publish(json!({ "type": "sticker_delete", "id": id }));
-    Ok(Json(json!({ "ok": true })))
-}
-
-// -------------------------------------------------------------- reactions
-
-/// An emoji: a few symbol characters, nothing that is a letter, digit,
-/// space or control character.
-fn valid_emoji(emoji: &str) -> bool {
-    let count = emoji.chars().count();
-    (1..=8).contains(&count)
-        && emoji.len() <= 32
-        && emoji
-            .chars()
-            .all(|c| !c.is_ascii_alphanumeric() && !c.is_whitespace() && !c.is_control())
-}
-
-/// `gif:<id>` reacts with a GIF; the id is a media id (32 lowercase hex digits).
-pub(crate) fn gif_reaction_id(emoji: &str) -> Option<&str> {
-    media_reaction_id(emoji, "gif:")
-}
-
-/// `stk:<id>` reacts with a sticker, by its picture's media id, so the reaction
-/// keeps showing if the sticker is deleted later.
-fn sticker_reaction_id(emoji: &str) -> Option<&str> {
-    media_reaction_id(emoji, "stk:")
-}
-
-/// `emo:<id>` reacts with an emoji someone made, also by its picture's media id.
-fn custom_reaction_id(emoji: &str) -> Option<&str> {
-    media_reaction_id(emoji, "emo:")
-}
-
-fn media_reaction_id<'a>(emoji: &'a str, prefix: &str) -> Option<&'a str> {
-    let id = emoji.strip_prefix(prefix)?;
-    (id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    .then_some(id)
-}
-
-#[derive(Deserialize)]
-pub struct ReactionRequest {
-    emoji: String,
-    on: bool,
-}
-
-/// `PUT /api/messages/{id}/reaction`: add or remove my reaction.
-pub async fn react(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(message_id): Path<i64>,
-    Json(request): Json<ReactionRequest>,
-) -> ApiResult<Value> {
-    crate::moderation::ensure_active(&user)?;
-    let chat = chat(&state);
-    let gif = gif_reaction_id(&request.emoji);
-    let sticker = sticker_reaction_id(&request.emoji);
-    let custom = custom_reaction_id(&request.emoji);
-    if gif.is_none() && sticker.is_none() && custom.is_none() && !valid_emoji(&request.emoji) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "That is not an emoji."));
-    }
-    if !chat.allow(&format!("react:{}", user.id), 30, Duration::from_secs(10)) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "You are reacting too fast.",
-        ));
-    }
-    let message =
-        sqlx::query("SELECT channel_id FROM messages WHERE id = ? AND deleted_at IS NULL")
-            .bind(message_id)
-            .fetch_optional(&chat.db)
-            .await
-            .map_err(internal)?
-            .ok_or(ApiError(StatusCode::NOT_FOUND, "No such message."))?;
-    let channel_id = message.get::<i64, _>("channel_id");
-    let channel = crate::access::ensure_read(chat, &user, channel_id).await?;
-    crate::pins::ensure_may_touch(&channel, &user)?;
-
-    // A GIF reaction names a GIF that is already on the server and that you can open yourself.
-    if let (Some(media_id), true) = (gif, request.on) {
-        let gif = sqlx::query("SELECT 1 FROM media WHERE id = ? AND kind = 'attachment' AND mime = 'image/gif'")
-            .bind(media_id)
-            .fetch_optional(&chat.db)
-            .await
-            .map_err(internal)?;
-        if gif.is_none() || !crate::access::may_open(chat, &user, media_id).await? {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "No such GIF."));
-        }
-    }
-    // A sticker reaction needs a sticker that is still in the picker. Taking it
-    // back never checks, so it can always be removed.
-    if let (Some(media_id), true) = (sticker, request.on) {
-        sqlx::query("SELECT 1 FROM stickers WHERE media_id = ? AND deleted_at IS NULL")
-            .bind(media_id)
-            .fetch_optional(&chat.db)
-            .await
-            .map_err(internal)?
-            .ok_or(ApiError(StatusCode::BAD_REQUEST, "No such sticker."))?;
-    }
-    if let (Some(media_id), true) = (custom, request.on) {
-        sqlx::query("SELECT 1 FROM emojis WHERE media_id = ? AND deleted_at IS NULL")
-            .bind(media_id)
-            .fetch_optional(&chat.db)
-            .await
-            .map_err(internal)?
-            .ok_or(ApiError(StatusCode::BAD_REQUEST, "No such emoji."))?;
-    }
-
-    let changed = if request.on {
-        let kinds = sqlx::query(
-            "SELECT COUNT(DISTINCT emoji) AS n FROM reactions WHERE message_id = ? AND emoji != ?",
-        )
-        .bind(message_id)
-        .bind(&request.emoji)
-        .fetch_one(&chat.db)
-        .await
-        .map_err(internal)?
-        .get::<i64, _>("n");
-        if kinds >= MAX_REACTIONS_PER_MESSAGE {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "That message has as many different reactions as it can hold.",
-            ));
-        }
-        sqlx::query(
-            "INSERT OR IGNORE INTO reactions (message_id, user_id, emoji, created_at) \
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(message_id)
-        .bind(user.id)
-        .bind(&request.emoji)
-        .bind(now_ms())
-        .execute(&chat.db)
-        .await
-        .map_err(internal)?
-        .rows_affected()
-            > 0
-    } else {
-        sqlx::query("DELETE FROM reactions WHERE message_id = ? AND user_id = ? AND emoji = ?")
-            .bind(message_id)
-            .bind(user.id)
-            .bind(&request.emoji)
-            .execute(&chat.db)
-            .await
-            .map_err(internal)?
-            .rows_affected()
-            > 0
-    };
-    if changed {
-        crate::access::publish(
-            chat,
-            channel_id,
-            json!({
-                "type": "reaction",
-                "messageId": message_id,
-                "channelId": channel_id,
-                "userId": user.id,
-                "emoji": request.emoji,
-                "on": request.on,
-            }),
-        )
-        .await;
-    }
-    Ok(Json(json!({ "ok": true })))
-}
-
-/// Adds each message's reactions to its JSON, in the order they were first used.
-pub async fn attach_reactions(db: &SqlitePool, messages: &mut [Value]) -> Result<(), ApiError> {
-    let ids: Vec<i64> = messages.iter().filter_map(|m| m["id"].as_i64()).collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let marks = vec!["?"; ids.len()].join(",");
-    let sql = format!(
-        "SELECT message_id, emoji, user_id FROM reactions WHERE message_id IN ({marks}) \
-         ORDER BY created_at, rowid"
-    );
-    let mut query = sqlx::query(&sql);
-    for id in &ids {
-        query = query.bind(id);
-    }
-    let rows = query.fetch_all(db).await.map_err(internal)?;
-
-    let mut grouped: HashMap<i64, Vec<(String, Vec<i64>)>> = HashMap::new();
-    for row in rows {
-        let list = grouped.entry(row.get("message_id")).or_default();
-        let emoji: String = row.get("emoji");
-        let user: i64 = row.get("user_id");
-        match list.iter_mut().find(|(known, _)| *known == emoji) {
-            Some((_, users)) => users.push(user),
-            None => list.push((emoji, vec![user])),
-        }
-    }
-    for message in messages {
-        let Some(id) = message["id"].as_i64() else {
-            continue;
-        };
-        let reactions: Vec<Value> = grouped
-            .remove(&id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(emoji, users)| json!({ "emoji": emoji, "userIds": users }))
-            .collect();
-        message["reactions"] = Value::Array(reactions);
-    }
-    Ok(())
 }

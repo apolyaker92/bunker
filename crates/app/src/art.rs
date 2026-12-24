@@ -13,11 +13,13 @@ pub const STONE: Color = Color::from_rgb8(0xa8, 0xa5, 0x9b);
 pub const BLACK: Color = Color::BLACK;
 
 // Bold, so that scripts the font lacks fall back to a bold system font
-pub const WIDE: Font = Font { weight: iced::font::Weight::Bold, ..Font::with_name("Client Wide") };
+pub const WIDE: Font = Font {
+    weight: iced::font::Weight::Bold,
+    ..Font::with_name("Client Wide")
+};
 pub const TEXT: Font = Font::with_name("Client Text");
 pub const MONO: Font = Font::with_name("Client Mono");
 
-/// A rectangle with corners cut off: top left, top right, bottom right, bottom left.
 pub fn cut(at: Point, s: Size, c: [f32; 4]) -> Path {
     let (l, t, r, b) = (at.x, at.y, at.x + s.width, at.y + s.height);
     Path::new(|p| {
@@ -33,7 +35,6 @@ pub fn cut(at: Point, s: Size, c: [f32; 4]) -> Path {
     })
 }
 
-/// Black dots on a staggered grid; `dark` gives how much ink (0 to 1) goes at a point.
 fn halftone(f: &mut Frame, area: Size, cell: f32, dark: impl Fn(f32, f32) -> f32) {
     let dots = Path::new(|p| {
         let (mut y, mut odd) = (cell / 2., false);
@@ -64,23 +65,26 @@ fn bust(light: f32, stretch: f32, x: f32, y: f32) -> f32 {
     }
 }
 
-/// A colour and a light direction for each person, always the same for the same name.
 pub fn person(name: &str) -> (Color, f32) {
-    let colors = [ORANGE, BONE, Color::from_rgb8(0x8f, 0x7b, 0xff), Color::from_rgb8(0xff, 0xb1, 0x99), Color::from_rgb8(0xc9, 0xc6, 0xbb)];
-    let n = name.bytes().fold(0usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize));
+    let colors = [
+        ORANGE,
+        BONE,
+        Color::from_rgb8(0x8f, 0x7b, 0xff),
+        Color::from_rgb8(0xff, 0xb1, 0x99),
+        Color::from_rgb8(0xc9, 0xc6, 0xbb),
+    ];
+    let n = name
+        .bytes()
+        .fold(0usize, |n, b| n.wrapping_mul(31).wrapping_add(b as usize));
     (colors[n % 5], [0.3, 0.7, 0.35, 0.72, 0.5][n % 5])
 }
 
-/// Still artwork. It is drawn once and kept until its size or content changes.
 #[derive(Clone, Debug, Hash)]
 pub enum Art {
-    /// The sign-in screen's words, in letters A to Z.
     SignIn(&'static str),
     Face(String),
     Tile { name: String, talking: bool },
-    /// Registration crosses, starting at this column and row so they stay off text.
     Crosses(u8, u8),
-    /// The selected channel: one cut corner.
     Tab,
     Chip { on: bool, dark: bool },
     Unread,
@@ -122,7 +126,11 @@ impl Art {
                 }
                 halftone(f, s, 8., |x, y| {
                     let t = 0.05 + 0.3 * x.powf(2.2) - 0.05 * (x * 9.).sin();
-                    let sky = if y < t { ((t - y) * 9.).min(1.) * if x > 0.5 { 1. } else { 0.35 } } else { 0. };
+                    let sky = if y < t {
+                        ((t - y) * 9.).min(1.) * if x > 0.5 { 1. } else { 0.35 }
+                    } else {
+                        0.
+                    };
                     sky + 0.8 * (x - 0.55).max(0.) * (1. - (y - 0.93 + 0.25 * x).abs() * 5.).max(0.)
                 });
             }
@@ -130,8 +138,11 @@ impl Art {
                 let (color, light) = person(name);
                 f.fill(&cut(Point::ORIGIN, s, [s.width * 0.2, 0., s.width * 0.2, 0.]), color);
                 halftone(f, s, if s.width < 40. { 2.6 } else { 3. }, |x, y| {
-                    // Keep the cut corners clear
-                    if x > 0.98 || y > 0.98 || x + y > 1.76 { 0. } else { bust(light, 1., x, y) }
+                    if x > 0.98 || y > 0.98 || x + y > 1.76 {
+                        0.
+                    } else {
+                        bust(light, 1., x, y)
+                    }
                 });
             }
             Art::Tile { name, talking } => {
@@ -163,19 +174,26 @@ impl Art {
                 f.fill(&cut(Point::ORIGIN, s, [6., 0., 6., 0.]), c);
             }
             Art::Unread => f.fill(&cut(Point::ORIGIN, s, [5., 0., 5., 0.]), ORANGE),
-            Art::Label { light } => f.fill(&cut(Point::ORIGIN, s, [0., 12., 0., 0.]), if *light { BONE } else { BLACK }),
+            Art::Label { light } => f.fill(
+                &cut(Point::ORIGIN, s, [0., 12., 0., 0.]),
+                if *light { BONE } else { BLACK },
+            ),
         }
     }
 }
 
-/// Draws a word in block letters that fill `room` exactly.
 fn word(f: &mut Frame, name: &str, at: Point, room: Size) {
     let w = glyphs::width(name).expect("a block letter for every character");
     let shape = Path::new(|b| glyphs::draw(b, name, at, room.width / w, room.height / 160.));
-    f.fill(&shape, Fill { rule: Rule::EvenOdd, ..Fill::from(BONE) });
+    f.fill(
+        &shape,
+        Fill {
+            rule: Rule::EvenOdd,
+            ..Fill::from(BONE)
+        },
+    );
 }
 
-/// A button with two cut corners.
 pub struct CutButton<M> {
     pub label: &'static str,
     pub color: Color,
@@ -190,7 +208,9 @@ impl<M: Clone> canvas::Program<M> for CutButton<M> {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if cursor.is_over(bounds) => {
                 Some(Action::publish(self.press.clone()).and_capture())
             }
-            Event::Mouse(_) if std::mem::replace(over, cursor.is_over(bounds)) != *over => Some(Action::request_redraw()),
+            Event::Mouse(_) if std::mem::replace(over, cursor.is_over(bounds)) != *over => {
+                Some(Action::request_redraw())
+            }
             _ => None,
         }
     }
@@ -198,7 +218,10 @@ impl<M: Clone> canvas::Program<M> for CutButton<M> {
     fn draw(&self, over: &bool, r: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let mut f = Frame::new(r, bounds.size());
         let hover = if self.color == BONE { ORANGE } else { STONE };
-        f.fill(&cut(Point::ORIGIN, f.size(), [12., 0., 12., 0.]), if *over { hover } else { self.color });
+        f.fill(
+            &cut(Point::ORIGIN, f.size(), [12., 0., 12., 0.]),
+            if *over { hover } else { self.color },
+        );
         f.fill_text(canvas::Text {
             content: self.label.into(),
             position: f.center() + Vector::new(0., 0.),
@@ -213,6 +236,10 @@ impl<M: Clone> canvas::Program<M> for CutButton<M> {
     }
 
     fn mouse_interaction(&self, _: &bool, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
-        if cursor.is_over(bounds) { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
+        if cursor.is_over(bounds) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
     }
 }

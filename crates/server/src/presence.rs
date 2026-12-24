@@ -1,24 +1,22 @@
 //! Away and Do not disturb. The status lives only in memory (it is gone when the
 //! person disconnects), and each app re-sends the one its owner last chose.
 
-use std::{sync::Arc, time::Duration};
-
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::chat,
+    error::{ApiError, ApiResult},
+};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat},
-    AppState,
-};
+use std::{sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
 pub struct StatusRequest {
     status: String,
 }
 
-/// `PUT /api/users/me/status`: online, away or dnd.
 pub async fn set_status(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -26,10 +24,7 @@ pub async fn set_status(
 ) -> ApiResult<Value> {
     let chat = chat(&state);
     if !matches!(request.status.as_str(), "online" | "away" | "dnd") {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "A status is online, away or dnd.",
-        ));
+        return Err(ApiError(StatusCode::BAD_REQUEST, "A status is online, away or dnd."));
     }
     if !chat.allow(&format!("status:{}", user.session), 30, Duration::from_secs(60)) {
         return Err(ApiError(

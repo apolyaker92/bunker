@@ -4,8 +4,13 @@
 //!
 //! Admins' own uploads do not count toward the total; they are still in the history.
 
-use std::sync::Arc;
-
+use crate::{
+    AppState,
+    accounts::AuthUser,
+    chat::{Chat, chat},
+    db::now_ms,
+    error::{ApiError, ApiResult, internal},
+};
 use axum::{
     Json,
     extract::{Query, State},
@@ -14,26 +19,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
-
-use crate::{
-    accounts::AuthUser,
-    chat::{ApiError, ApiResult, Chat, chat, internal},
-    db::now_ms,
-    AppState,
-};
+use std::sync::Arc;
 
 pub const LOG_KEEP_MS: i64 = 90 * 24 * 60 * 60 * 1000;
-
-fn require_admin(user: &AuthUser) -> Result<(), ApiError> {
-    if user.role == "admin" {
-        Ok(())
-    } else {
-        Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "Only an admin can do that.",
-        ))
-    }
-}
 
 pub fn paused_error() -> ApiError {
     ApiError(
@@ -51,7 +39,6 @@ async fn is_paused(chat: &Chat) -> Result<bool, ApiError> {
         != 0)
 }
 
-/// Refuses the upload when uploads are paused.
 pub async fn ensure_open(chat: &Chat) -> Result<(), ApiError> {
     if is_paused(chat).await? {
         Err(paused_error())
@@ -63,25 +50,22 @@ pub async fn ensure_open(chat: &Chat) -> Result<(), ApiError> {
 /// How much counted data was uploaded in the current window: the last
 /// `burst_window_ms`, but never before the moment uploads were last resumed.
 pub async fn recent_counted(chat: &Chat) -> Result<u64, ApiError> {
-    let resumed: i64 =
-        sqlx::query("SELECT COALESCE(resumed_at, 0) AS at FROM upload_state WHERE id = 1")
+    let resumed: i64 = sqlx::query("SELECT COALESCE(resumed_at, 0) AS at FROM upload_state WHERE id = 1")
+        .fetch_one(&chat.db)
+        .await
+        .map_err(internal)?
+        .get("at");
+    let since = (now_ms() - chat.settings().burst_window_ms).max(resumed);
+    let total: i64 =
+        sqlx::query("SELECT COALESCE(SUM(size), 0) AS total FROM upload_log WHERE counted = 1 AND created_at > ?")
+            .bind(since)
             .fetch_one(&chat.db)
             .await
             .map_err(internal)?
-            .get("at");
-    let since = (now_ms() - chat.settings().burst_window_ms).max(resumed);
-    let total: i64 = sqlx::query(
-        "SELECT COALESCE(SUM(size), 0) AS total FROM upload_log WHERE counted = 1 AND created_at > ?",
-    )
-    .bind(since)
-    .fetch_one(&chat.db)
-    .await
-    .map_err(internal)?
-    .get("total");
+            .get("total");
     Ok(total.max(0) as u64)
 }
 
-/// The uploads going on now. They are in the log only once they are done.
 #[derive(Default)]
 pub struct Uploading {
     bytes: std::sync::Mutex<Bytes>,
@@ -90,9 +74,7 @@ pub struct Uploading {
 }
 #[derive(Default)]
 struct Bytes {
-    /// Of uploads that are not done.
     going: i64,
-    /// Of all uploads since the start, except those that failed.
     ever: i64,
 }
 
@@ -101,7 +83,6 @@ pub struct Counted<'a> {
     all: &'a Uploading,
     counted: bool,
     size: i64,
-    /// What to add to `ever` for the total within the window.
     before: i64,
     kept: bool,
 }
@@ -111,10 +92,15 @@ impl<'a> Counted<'a> {
         let _one = chat.uploading.logging.lock().await;
         let logged = if counted { recent_counted(chat).await? as i64 } else { 0 };
         let bytes = chat.uploading.lock();
-        Ok(Self { all: &chat.uploading, counted, size: 0, before: logged + bytes.going - bytes.ever, kept: false })
+        Ok(Self {
+            all: &chat.uploading,
+            counted,
+            size: 0,
+            before: logged + bytes.going - bytes.ever,
+            kept: false,
+        })
     }
 
-    /// Takes in more, and says how much everyone has sent within the window.
     pub fn add(&mut self, size: usize) -> u64 {
         if !self.counted {
             return 0;
@@ -144,31 +130,22 @@ impl Uploading {
     }
 }
 
-/// Stops all uploads and tells everyone (admins act on it).
 pub async fn trip(chat: &Chat, reason: &str) {
-    let changed = sqlx::query(
-        "UPDATE upload_state SET paused = 1, reason = ?, paused_at = ? WHERE id = 1 AND paused = 0",
-    )
-    .bind(reason)
-    .bind(now_ms())
-    .execute(&chat.db)
-    .await
-    .map(|done| done.rows_affected() > 0)
-    .unwrap_or(false);
+    let changed =
+        sqlx::query("UPDATE upload_state SET paused = 1, reason = ?, paused_at = ? WHERE id = 1 AND paused = 0")
+            .bind(reason)
+            .bind(now_ms())
+            .execute(&chat.db)
+            .await
+            .map(|done| done.rows_affected() > 0)
+            .unwrap_or(false);
     if changed {
-        chat.hub
-            .publish(json!({ "type": "uploads_state", "paused": true }));
+        chat.hub.publish(json!({ "type": "uploads_state", "paused": true }));
     }
 }
 
 /// Adds an upload to the history, and trips the breaker if it tipped the total over.
-pub async fn record_upload(
-    chat: &Chat,
-    user: &AuthUser,
-    name: &str,
-    size: u64,
-    mut upload: Counted<'_>,
-) {
+pub async fn record_upload(chat: &Chat, user: &AuthUser, name: &str, size: u64, mut upload: Counted<'_>) {
     let _one = chat.uploading.logging.lock().await;
     let _ = sqlx::query(
         "INSERT INTO upload_log (user_id, name, size, counted, by_admin, created_at) \
@@ -202,8 +179,6 @@ pub fn burst_reason(chat: &Chat) -> String {
     )
 }
 
-/// `GET /api/uploads/state`: whether uploads are on. Everyone may ask; admins also
-/// get the reason and the running total.
 pub async fn get_state(State(state): State<Arc<AppState>>, user: AuthUser) -> ApiResult<Value> {
     let chat = chat(&state);
     let row = sqlx::query("SELECT paused, reason, paused_at FROM upload_state WHERE id = 1")
@@ -229,13 +204,12 @@ pub struct HistoryQuery {
     limit: Option<i64>,
 }
 
-/// `GET /api/uploads/history`: recent uploads and who sent how much lately (admins).
 pub async fn history(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Query(query): Query<HistoryQuery>,
 ) -> ApiResult<Value> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let chat = chat(&state);
     let rows = sqlx::query(
         "SELECT l.id, l.user_id, u.display_name, u.username, l.name, l.size, l.counted, \
@@ -262,7 +236,6 @@ pub async fn history(
             })
         })
         .collect();
-    // Who sent how much in the current window.
     let since = now_ms() - chat.settings().burst_window_ms;
     let totals = sqlx::query(
         "SELECT l.user_id, u.display_name, COUNT(*) AS files, SUM(l.size) AS bytes \
@@ -287,28 +260,23 @@ pub async fn history(
     Ok(Json(json!({ "uploads": uploads, "byPerson": by_person })))
 }
 
-/// `POST /api/uploads/resume`: an admin, having looked at the history, turns
-/// uploads back on. What was counted before does not count again.
+/// What was counted before does not count again.
 pub async fn resume(State(state): State<Arc<AppState>>, user: AuthUser) -> ApiResult<Value> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let chat = chat(&state);
-    sqlx::query(
-        "UPDATE upload_state SET paused = 0, reason = NULL, resumed_by = ?, resumed_at = ? WHERE id = 1",
-    )
-    .bind(user.id)
-    .bind(now_ms())
-    .execute(&chat.db)
-    .await
-    .map_err(internal)?;
-    chat.hub
-        .publish(json!({ "type": "uploads_state", "paused": false }));
+    sqlx::query("UPDATE upload_state SET paused = 0, reason = NULL, resumed_by = ?, resumed_at = ? WHERE id = 1")
+        .bind(user.id)
+        .bind(now_ms())
+        .execute(&chat.db)
+        .await
+        .map_err(internal)?;
+    chat.hub.publish(json!({ "type": "uploads_state", "paused": false }));
     crate::moderation::audit(chat, user.id, "uploads_resume", None, "").await;
     Ok(Json(json!({ "ok": true })))
 }
 
-/// `POST /api/uploads/pause`: an admin stops uploads by hand.
 pub async fn pause(State(state): State<Arc<AppState>>, user: AuthUser) -> ApiResult<Value> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let chat = chat(&state);
     trip(chat, "An admin paused uploads.").await;
     crate::moderation::audit(chat, user.id, "uploads_pause", None, "").await;

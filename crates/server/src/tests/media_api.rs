@@ -1,6 +1,5 @@
 use super::*;
 
-/// A stand-in for Giphy's API on a local port.
 async fn fake_giphy() -> String {
     use axum::{Json as J, extract::Query as Q, response::IntoResponse, routing::get as g};
     let app = axum::Router::new()
@@ -27,10 +26,8 @@ async fn fake_giphy() -> String {
             g(|Q(q): Q<std::collections::HashMap<String, String>>| async move {
                 // A key named "limited-key" is over its hourly limit.
                 if q["api_key"] == "limited-key" {
-                    return (axum::http::StatusCode::TOO_MANY_REQUESTS, "slow down")
-                        .into_response();
+                    return (axum::http::StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
                 }
-                // Otherwise one GIF whose id says which key was used.
                 J(serde_json::json!({ "data": [
                     { "id": q["api_key"], "title": "t", "images": {
                         "fixed_height_small": { "url": "https://media1.giphy.com/media/a/100.gif" },
@@ -90,17 +87,8 @@ async fn gif_reactions_use_a_gif_already_on_the_server() {
     let (_, up) = raw(&app, "POST", "/api/media", Some(&alice), gif()).await;
     let media = up["id"].as_str().unwrap().to_string();
     let reaction = format!("gif:{media}");
-    // The one who uploaded it can react with it.
-    assert_eq!(
-        react(alice.clone(), reaction.clone(), true).await,
-        StatusCode::OK
-    );
-    // Once it is a reaction, anyone can add theirs.
-    assert_eq!(
-        react(bob.clone(), reaction.clone(), true).await,
-        StatusCode::OK
-    );
-    // Made-up ids, other names and pictures that are not GIFs are refused.
+    assert_eq!(react(alice.clone(), reaction.clone(), true).await, StatusCode::OK);
+    assert_eq!(react(bob.clone(), reaction.clone(), true).await, StatusCode::OK);
     for bad in [
         "gif:".to_string(),
         "gif:zz".to_string(),
@@ -148,14 +136,7 @@ async fn stickers_can_be_reactions_and_stay_when_the_sticker_is_deleted() {
     )
     .await;
     let id = message["id"].as_i64().unwrap();
-    let (_, sticker) = raw(
-        &app,
-        "POST",
-        "/api/stickers?name=wave",
-        Some(&alice),
-        png(10),
-    )
-    .await;
+    let (_, sticker) = raw(&app, "POST", "/api/stickers?name=wave", Some(&alice), png(10)).await;
     let sticker_id = sticker["id"].as_i64().unwrap();
     let reaction = format!("stk:{}", sticker["mediaId"].as_str().unwrap());
     let react = |token: String, emoji: String, on: bool| {
@@ -172,10 +153,7 @@ async fn stickers_can_be_reactions_and_stay_when_the_sticker_is_deleted() {
             .0
         }
     };
-    assert_eq!(
-        react(bob.clone(), reaction.clone(), true).await,
-        StatusCode::OK
-    );
+    assert_eq!(react(bob.clone(), reaction.clone(), true).await, StatusCode::OK);
     for bad in [
         "stk:".to_string(),
         "stk:zz".to_string(),
@@ -183,13 +161,9 @@ async fn stickers_can_be_reactions_and_stay_when_the_sticker_is_deleted() {
     ] {
         assert_eq!(react(bob.clone(), bad, true).await, StatusCode::BAD_REQUEST);
     }
-    // A picture that is not a sticker cannot be used as one.
     let (_, up) = raw(&app, "POST", "/api/media", Some(&alice), png(10)).await;
     let plain = format!("stk:{}", up["id"].as_str().unwrap());
-    assert_eq!(
-        react(bob.clone(), plain, true).await,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(react(bob.clone(), plain, true).await, StatusCode::BAD_REQUEST);
     // Deleting the sticker stops new reactions but keeps the existing one.
     let (status, _) = call(
         &app,
@@ -232,29 +206,18 @@ async fn pictures_and_gifs_attach_to_messages_and_only_to_their_sender() {
         .unwrap();
     let path = format!("/api/channels/{general}/messages");
 
-    // Anything can be uploaded (it is just a file), but only when signed in
-    // and not empty.
     assert_eq!(
-        raw(&app, "POST", "/api/media", Some(&alice), Vec::new())
-            .await
-            .0,
+        raw(&app, "POST", "/api/media", Some(&alice), Vec::new()).await.0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
         raw(&app, "POST", "/api/media", None, png(10)).await.0,
         StatusCode::UNAUTHORIZED
     );
-    // There is no size limit: a 12 MB picture goes through.
     assert_eq!(
-        raw(
-            &app,
-            "POST",
-            "/api/media",
-            Some(&alice),
-            png(12 * 1024 * 1024)
-        )
-        .await
-        .0,
+        raw(&app, "POST", "/api/media", Some(&alice), png(12 * 1024 * 1024))
+            .await
+            .0,
         StatusCode::OK
     );
     let (status, up) = raw(&app, "POST", "/api/media", Some(&alice), gif()).await;
@@ -262,8 +225,12 @@ async fn pictures_and_gifs_attach_to_messages_and_only_to_their_sender() {
     assert_eq!(up["mime"], "image/gif");
     let media_id = up["id"].as_str().unwrap().to_owned();
 
-    // Before it is sent, only its sender can open it. It is served with its real type.
-    assert_eq!(call(&app, "GET", &format!("/api/media/{media_id}"), Some(&bob), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        call(&app, "GET", &format!("/api/media/{media_id}"), Some(&bob), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     let response = app
         .clone()
         .oneshot(
@@ -279,13 +246,10 @@ async fn pictures_and_gifs_attach_to_messages_and_only_to_their_sender() {
     assert_eq!(response.headers()["content-type"], "image/gif");
     assert_eq!(response.headers()["x-content-type-options"], "nosniff");
     assert_eq!(
-        call(&app, "GET", &format!("/api/media/{media_id}"), None, None)
-            .await
-            .0,
+        call(&app, "GET", &format!("/api/media/{media_id}"), None, None).await.0,
         StatusCode::UNAUTHORIZED
     );
 
-    // Someone else cannot attach it; the sender can, with or without text.
     let (status, _) = call(
         &app,
         "POST",
@@ -363,9 +327,7 @@ async fn housekeeping_runs_even_when_chat_is_kept_forever() {
 async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
     let pool = db::open_memory().await.unwrap();
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
-    let app = router(Arc::new(AppState {
-        chat: chat.clone(),
-    }));
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
     let (alice, _) = register(&app, "alice").await;
     let (_, list) = call(&app, "GET", "/api/channels", Some(&alice), None).await;
     let general = list["channels"]
@@ -378,7 +340,6 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
         .unwrap();
     let path = format!("/api/channels/{general}/messages");
 
-    // A 30 MB "zip", with a name that tries to walk out of the folder.
     let mut zip = b"PK\x03\x04".to_vec();
     zip.extend(std::iter::repeat_n(9u8, 30 * 1024 * 1024));
     let (status, up) = raw(
@@ -392,10 +353,7 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(up["mime"], "application/octet-stream");
     assert_eq!(up["size"], zip.len());
-    assert_eq!(
-        up["name"], "evil.zip",
-        "path parts and awkward characters are dropped"
-    );
+    assert_eq!(up["name"], "evil.zip", "path parts and awkward characters are dropped");
     let id = up["id"].as_str().unwrap().to_owned();
     assert!(
         chat.media_dir.join(&id).exists(),
@@ -408,7 +366,6 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
         .unwrap();
     assert_eq!(in_db, 0);
 
-    // Sent as a message, it carries its name and size.
     let (status, message) = call(
         &app,
         "POST",
@@ -421,7 +378,6 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
     assert_eq!(message["attachment"]["name"], "evil.zip");
     assert_eq!(message["attachment"]["size"], zip.len());
 
-    // Downloaded: the whole file, always as a download, never inline.
     let response = app
         .clone()
         .oneshot(
@@ -434,10 +390,7 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()["content-type"],
-        "application/octet-stream"
-    );
+    assert_eq!(response.headers()["content-type"], "application/octet-stream");
     assert!(
         response.headers()["content-disposition"]
             .to_str()
@@ -445,12 +398,9 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
             .starts_with("attachment; filename=\"evil.zip\"")
     );
     assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-    let body = to_bytes(response.into_body(), 64 * 1024 * 1024)
-        .await
-        .unwrap();
+    let body = to_bytes(response.into_body(), 64 * 1024 * 1024).await.unwrap();
     assert_eq!(body.len(), zip.len());
 
-    // A script or page cannot masquerade as a picture or be shown by the app.
     let (_, page) = raw(
         &app,
         "POST",
@@ -460,29 +410,16 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
     )
     .await;
     assert_eq!(page["mime"], "application/octet-stream");
-    // An optional ceiling can be set for a server that wants one.
     let mut limited = (*chat.settings()).clone();
     limited.max_upload = 1024 * 1024;
     chat.set_settings(limited);
-    let capped = raw(
-        &app,
-        "POST",
-        "/api/media",
-        Some(&alice),
-        vec![7u8; 2 * 1024 * 1024],
-    )
-    .await
-    .0;
+    let capped = raw(&app, "POST", "/api/media", Some(&alice), vec![7u8; 2 * 1024 * 1024])
+        .await
+        .0;
     assert_eq!(capped, StatusCode::PAYLOAD_TOO_LARGE);
     let leftovers = std::fs::read_dir(&chat.media_dir)
         .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".part")
-        })
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part"))
         .count();
     assert_eq!(leftovers, 0, "a refused upload leaves nothing behind");
 }
@@ -491,17 +428,9 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
 async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_from_home() {
     let app = chat_app().await;
     let (alice, _) = register(&app, "alice").await;
-    // A tiny MP4-shaped file: its type comes from the first bytes.
     let mut mp4 = vec![0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
     mp4.extend((0..200u8).collect::<Vec<_>>());
-    let (status, up) = raw(
-        &app,
-        "POST",
-        "/api/media?name=clip.mp4",
-        Some(&alice),
-        mp4.clone(),
-    )
-    .await;
+    let (status, up) = raw(&app, "POST", "/api/media?name=clip.mp4", Some(&alice), mp4.clone()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(up["mime"], "video/mp4");
     let id = up["id"].as_str().unwrap();
@@ -517,17 +446,12 @@ async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_fr
             if let Some(range) = range {
                 request = request.header("range", range);
             }
-            let response = tower::ServiceExt::oneshot(
-                app,
-                request.body(axum::body::Body::empty()).unwrap(),
-            )
-            .await
-            .unwrap();
-            let status = response.status();
-            let headers = response.headers().clone();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            let response = tower::ServiceExt::oneshot(app, request.body(axum::body::Body::empty()).unwrap())
                 .await
                 .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
             (status, headers, body)
         }
     };
@@ -537,19 +461,14 @@ async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_fr
     assert_eq!(headers["content-disposition"], "inline");
     assert_eq!(headers["accept-ranges"], "bytes");
     assert_eq!(body.len(), mp4.len());
-    // Seeking: a piece, the tail, and a request past the end.
     let (status, headers, body) = get(Some("bytes=10-19")).await;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(&body[..], &mp4[10..20]);
-    assert_eq!(
-        headers["content-range"],
-        format!("bytes 10-19/{}", mp4.len())
-    );
+    assert_eq!(headers["content-range"], format!("bytes 10-19/{}", mp4.len()));
     let (_, _, tail) = get(Some("bytes=-5")).await;
     assert_eq!(&tail[..], &mp4[mp4.len() - 5..]);
     let (status, _, _) = get(Some("bytes=9999-")).await;
     assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
-    // Anything that is not recognised audio, video or a picture stays a download.
     let (_, other) = raw(
         &app,
         "POST",
@@ -576,7 +495,6 @@ async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_fr
             .starts_with("attachment")
     );
 
-    // The server never fetches addresses inside the home network.
     for target in [
         "http://127.0.0.1:1/",
         "http://192.168.1.1/",
@@ -587,10 +505,7 @@ async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_fr
         let (status, _) = call(
             &app,
             "GET",
-            &format!(
-                "/api/preview?url={}",
-                target.replace(':', "%3A").replace('/', "%2F")
-            ),
+            &format!("/api/preview?url={}", target.replace(':', "%3A").replace('/', "%2F")),
             Some(&alice),
             None,
         )
@@ -598,15 +513,9 @@ async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_fr
         assert_eq!(status, StatusCode::BAD_REQUEST, "{target}");
     }
     assert_eq!(
-        call(
-            &app,
-            "GET",
-            "/api/preview?url=http%3A%2F%2Fexample.com",
-            None,
-            None
-        )
-        .await
-        .0,
+        call(&app, "GET", "/api/preview?url=http%3A%2F%2Fexample.com", None, None)
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
 }
@@ -614,73 +523,43 @@ async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_fr
 #[tokio::test]
 async fn a_surge_of_uploads_stops_everyone_until_an_admin_resumes() {
     let pool = db::open_memory().await.unwrap();
-    // For the test: 3 MB within an hour is a surge.
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()).having(|s| s.burst_bytes = 3 * 1024 * 1024));
-    let app = router(Arc::new(AppState {
-        chat: chat.clone(),
-    }));
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
     let (admin, _) = register(&app, "alex").await;
     let (member, _) = register(&app, "brother").await;
     let (other, _) = register(&app, "carol").await;
     let mb = |n: usize| vec![7u8; n * 1024 * 1024];
     let state = |token: String| {
         let app = app.clone();
-        async move {
-            call(&app, "GET", "/api/uploads/state", Some(&token), None)
-                .await
-                .1
-        }
+        async move { call(&app, "GET", "/api/uploads/state", Some(&token), None).await.1 }
     };
 
-    // Admins can upload freely (and it does not count), small files are fine.
     assert_eq!(
-        raw(&app, "POST", "/api/media?name=a.bin", Some(&admin), mb(5))
+        raw(&app, "POST", "/api/media?name=a.bin", Some(&admin), mb(5)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        raw(&app, "POST", "/api/media?name=one.bin", Some(&member), mb(2))
             .await
             .0,
         StatusCode::OK
     );
-    assert_eq!(
-        raw(
-            &app,
-            "POST",
-            "/api/media?name=one.bin",
-            Some(&member),
-            mb(2)
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
     assert_eq!(state(member.clone()).await["paused"], false);
 
-    // The upload that tips the total over is stopped part-way, and everyone is paused.
     let mut events = chat.hub.subscribe();
     assert_eq!(
-        raw(
-            &app,
-            "POST",
-            "/api/media?name=two.bin",
-            Some(&member),
-            mb(2)
-        )
-        .await
-        .0,
+        raw(&app, "POST", "/api/media?name=two.bin", Some(&member), mb(2))
+            .await
+            .0,
         StatusCode::LOCKED
     );
     assert!(events.try_recv().unwrap().text.contains("uploads_state"));
     let leftovers = std::fs::read_dir(&chat.media_dir)
         .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".part")
-        })
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part"))
         .count();
     assert_eq!(leftovers, 0, "the stopped upload leaves nothing behind");
     assert_eq!(state(member.clone()).await["paused"], true);
-    // While paused nobody can upload, not even an admin or someone else.
     for token in [&member, &other, &admin] {
         assert_eq!(
             raw(&app, "POST", "/api/media", Some(token), mb(1)).await.0,
@@ -688,64 +567,40 @@ async fn a_surge_of_uploads_stops_everyone_until_an_admin_resumes() {
         );
     }
 
-    // Members see only that it is paused; admins see why and the history.
     assert!(state(member.clone()).await.get("reason").is_none());
     let admin_view = state(admin.clone()).await;
     assert!(admin_view["reason"].as_str().unwrap().contains("minutes"));
     assert_eq!(
-        call(&app, "GET", "/api/uploads/history", Some(&member), None)
-            .await
-            .0,
+        call(&app, "GET", "/api/uploads/history", Some(&member), None).await.0,
         StatusCode::FORBIDDEN
     );
     let (_, history) = call(&app, "GET", "/api/uploads/history", Some(&admin), None).await;
     let uploads = history["uploads"].as_array().unwrap();
-    assert_eq!(
-        uploads.len(),
-        2,
-        "the admin's file and the member's first file"
-    );
+    assert_eq!(uploads.len(), 2, "the admin's file and the member's first file");
     assert_eq!(uploads[0]["name"], "one.bin");
     assert_eq!(uploads[0]["counted"], true);
     assert_eq!(uploads[1]["byAdmin"], true);
     assert_eq!(uploads[1]["counted"], false);
-    assert_eq!(
-        history["byPerson"][0]["by"], "alex",
-        "largest sender first"
-    );
+    assert_eq!(history["byPerson"][0]["by"], "alex", "largest sender first");
 
-    // Only an admin can switch it back on, and what was counted does not count again.
     assert_eq!(
-        call(&app, "POST", "/api/uploads/resume", Some(&member), None)
-            .await
-            .0,
+        call(&app, "POST", "/api/uploads/resume", Some(&member), None).await.0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        call(&app, "POST", "/api/uploads/resume", Some(&admin), None)
-            .await
-            .0,
+        call(&app, "POST", "/api/uploads/resume", Some(&admin), None).await.0,
         StatusCode::OK
     );
     assert_eq!(state(member.clone()).await["paused"], false);
     assert_eq!(
-        raw(
-            &app,
-            "POST",
-            "/api/media?name=three.bin",
-            Some(&member),
-            mb(2)
-        )
-        .await
-        .0,
+        raw(&app, "POST", "/api/media?name=three.bin", Some(&member), mb(2))
+            .await
+            .0,
         StatusCode::OK
     );
 
-    // An admin can also pause by hand.
     assert_eq!(
-        call(&app, "POST", "/api/uploads/pause", Some(&admin), None)
-            .await
-            .0,
+        call(&app, "POST", "/api/uploads/pause", Some(&admin), None).await.0,
         StatusCode::OK
     );
     assert_eq!(
@@ -758,9 +613,7 @@ async fn a_surge_of_uploads_stops_everyone_until_an_admin_resumes() {
 async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retention_period() {
     let pool = db::open_memory().await.unwrap();
     let chat = Arc::new(chat::Chat::new(pool.clone(), CODE.into()).having(|s| s.retention_days = 30));
-    let app = router(Arc::new(AppState {
-        chat: chat.clone(),
-    }));
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
     let (alice, _) = register(&app, "alice").await;
     let (_, list) = call(&app, "GET", "/api/channels", Some(&alice), None).await;
     let general = list["channels"]
@@ -793,14 +646,7 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, file) = raw(
-        &app,
-        "POST",
-        "/api/media?name=old.zip",
-        Some(&alice),
-        vec![5u8; 1000],
-    )
-    .await;
+    let (_, file) = raw(&app, "POST", "/api/media?name=old.zip", Some(&alice), vec![5u8; 1000]).await;
     let file_id = file["id"].as_str().unwrap().to_owned();
     let (_, old_file) = call(
         &app,
@@ -820,7 +666,6 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
         Some(serde_json::json!({ "attachmentId": gif_id })),
     )
     .await;
-    // Make those three (and their uploads) 40 days old.
     for id in [&old_text["id"], &old_file["id"], &old_gif["id"]] {
         sqlx::query("UPDATE messages SET created_at = created_at - ? WHERE id = ?")
             .bind(40 * day)
@@ -834,7 +679,6 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
         .execute(&pool)
         .await
         .unwrap();
-    // The GIF is sent again now, so it is still in use.
     let (status, _) = call(
         &app,
         "POST",
@@ -844,27 +688,17 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    // A sticker made long ago must survive.
-    let (_, sticker) = raw(
-        &app,
-        "POST",
-        "/api/stickers?name=keep",
-        Some(&alice),
-        png(40),
-    )
-    .await;
+    let (_, sticker) = raw(&app, "POST", "/api/stickers?name=keep", Some(&alice), png(40)).await;
     sqlx::query("UPDATE media SET created_at = created_at - ? WHERE kind = 'sticker'")
         .bind(90 * day)
         .execute(&pool)
         .await
         .unwrap();
     let _ = sticker;
-    // An unfinished upload from a while ago.
     std::fs::create_dir_all(&chat.media_dir).unwrap();
     let stale = chat.media_dir.join("deadbeef.part");
     std::fs::write(&stale, b"half").unwrap();
-    let two_days_ago =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
+    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
     std::fs::File::options()
         .write(true)
         .open(&stale)
@@ -875,10 +709,7 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
     let mut events = chat.hub.subscribe();
     let done = retention::purge(&chat, db::now_ms()).await.unwrap();
     assert_eq!(done.messages, 3);
-    assert_eq!(
-        done.files, 1,
-        "only the old zip is unused; the GIF is in use again"
-    );
+    assert_eq!(done.files, 1, "only the old zip is unused; the GIF is in use again");
 
     let (_, history) = call(&app, "GET", &path, Some(&alice), None).await;
     let remaining = history["messages"].as_array().unwrap();
@@ -888,10 +719,7 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
         !chat.media_dir.join(&file_id).exists(),
         "the old file is gone from disk"
     );
-    assert!(
-        chat.media_dir.join(&gif_id).exists(),
-        "the GIF still in use stays"
-    );
+    assert!(chat.media_dir.join(&gif_id).exists(), "the GIF still in use stays");
     assert!(!stale.exists(), "an abandoned partial upload is cleaned up");
     let reactions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reactions")
         .fetch_one(&pool)
@@ -899,24 +727,16 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
         .unwrap();
     assert_eq!(reactions, 0, "reactions went with their message");
     let (_, stickers) = call(&app, "GET", "/api/stickers", Some(&alice), None).await;
-    assert_eq!(
-        stickers["stickers"].as_array().unwrap().len(),
-        1,
-        "stickers are kept"
-    );
-    // Open apps are told.
+    assert_eq!(stickers["stickers"].as_array().unwrap().len(), 1, "stickers are kept");
     let event = events.try_recv().expect("a purge event");
     assert!(event.text.contains("\"purge\""));
-    // Running it again finds nothing; a period of 0 keeps everything.
     assert_eq!(
         retention::purge(&chat, db::now_ms()).await.unwrap(),
         retention::Purged::default()
     );
     let forever = chat::Chat::new(pool.clone(), CODE.into());
     assert_eq!(
-        retention::purge(&forever, db::now_ms() + 400 * day)
-            .await
-            .unwrap(),
+        retention::purge(&forever, db::now_ms() + 400 * day).await.unwrap(),
         retention::Purged::default()
     );
 }
@@ -931,9 +751,7 @@ fn only_giphys_own_https_hosts_are_trusted() {
     assert!(!allowed_host("https://evil.example/media.giphy.com/x.gif"));
     assert!(!allowed_host("https://media.giphy.com.evil.example/x.gif"));
     assert!(!allowed_host("https://mediaX.evil.giphy.com.example/x.gif"));
-    assert!(!allowed_host(
-        "https://user@media.giphy.com@evil.example/x.gif"
-    ));
+    assert!(!allowed_host("https://user@media.giphy.com@evil.example/x.gif"));
     assert!(!allowed_host("not a url"));
 }
 
@@ -954,7 +772,6 @@ async fn the_gif_browser_lists_shared_gifs_and_searches_giphy_when_a_key_is_set(
         .unwrap();
     let path = format!("/api/channels/{general}/messages");
 
-    // Alice shares a GIF and a PNG; only the GIF is in the browser.
     let (_, up) = raw(&app, "POST", "/api/media", Some(&alice), gif()).await;
     let gif_id = up["id"].as_str().unwrap().to_owned();
     let (_, pic) = raw(&app, "POST", "/api/media", Some(&alice), png(20)).await;
@@ -980,7 +797,6 @@ async fn the_gif_browser_lists_shared_gifs_and_searches_giphy_when_a_key_is_set(
         StatusCode::UNAUTHORIZED
     );
 
-    // Bob can send Alice's GIF himself (it is already shared)...
     let (status, message) = call(
         &app,
         "POST",
@@ -1003,26 +819,25 @@ async fn the_gif_browser_lists_shared_gifs_and_searches_giphy_when_a_key_is_set(
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Search is off without a key...
     let (_, config) = call(&app, "GET", "/api/gifs/config", Some(&bob), None).await;
     assert_eq!(config["search"], false);
     assert_eq!(
-        call(&app, "GET", "/api/gifs/search?q=cats", Some(&bob), None)
-            .await
-            .0,
+        call(&app, "GET", "/api/gifs/search?q=cats", Some(&bob), None).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
 
-    // ...and on with one, returning only results on Giphy's own https hosts.
     let base = fake_giphy().await;
     let with_keys = |keys: &[&str]| {
-        crate::build_router(state.clone(), RouterConfig {
-            giphy: Arc::new(gifs::GiphyConfig::new(
-                base.clone(),
-                keys.iter().map(|key| (*key).to_owned()).collect(),
-            )),
-            ..Default::default()
-        })
+        crate::build_router(
+            state.clone(),
+            RouterConfig {
+                giphy: Arc::new(gifs::GiphyConfig::new(
+                    base.clone(),
+                    keys.iter().map(|key| (*key).to_owned()).collect(),
+                )),
+                ..Default::default()
+            },
+        )
     };
     let app = with_keys(&["test-key"]);
     let (_, config) = call(&app, "GET", "/api/gifs/config", Some(&bob), None).await;
@@ -1032,12 +847,8 @@ async fn the_gif_browser_lists_shared_gifs_and_searches_giphy_when_a_key_is_set(
     let results = found["gifs"].as_array().unwrap();
     assert_eq!(results.len(), 1, "other hosts and plain http are dropped");
     assert_eq!(results[0]["id"], "a1");
-    assert_eq!(
-        results[0]["url"],
-        "https://media1.giphy.com/media/a1/giphy.gif"
-    );
+    assert_eq!(results[0]["url"], "https://media1.giphy.com/media/a1/giphy.gif");
     assert_eq!(results[0]["title"], "cat jumps");
-    // No words: trending.
     let (status, trending) = call(&app, "GET", "/api/gifs/search", Some(&bob), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(trending["gifs"][0]["id"], "test-key");
@@ -1073,54 +884,30 @@ async fn anyone_can_make_stickers_and_send_them() {
         .unwrap();
     let path = format!("/api/channels/{general}/messages");
 
-    // A member (not just the admin) makes one; it is checked like any picture.
     assert_eq!(
-        raw(
-            &app,
-            "POST",
-            "/api/stickers?name=big",
-            Some(&bob),
-            png(600 * 1024)
-        )
-        .await
-        .0,
+        raw(&app, "POST", "/api/stickers?name=big", Some(&bob), png(600 * 1024))
+            .await
+            .0,
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(
-        raw(
-            &app,
-            "POST",
-            "/api/stickers?name=junk",
-            Some(&bob),
-            b"nope".to_vec()
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        raw(&app, "POST", "/api/stickers?name=", Some(&bob), png(10))
+        raw(&app, "POST", "/api/stickers?name=junk", Some(&bob), b"nope".to_vec())
             .await
             .0,
         StatusCode::BAD_REQUEST
     );
-    let (status, sticker) = raw(
-        &app,
-        "POST",
-        "/api/stickers?name=wave",
-        Some(&bob),
-        png(100),
-    )
-    .await;
+    assert_eq!(
+        raw(&app, "POST", "/api/stickers?name=", Some(&bob), png(10)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, sticker) = raw(&app, "POST", "/api/stickers?name=wave", Some(&bob), png(100)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sticker["name"], "wave");
     let id = sticker["id"].as_i64().unwrap();
 
-    // Everyone sees it in the list.
     let (_, stickers) = call(&app, "GET", "/api/stickers", Some(&alice), None).await;
     assert_eq!(stickers["stickers"].as_array().unwrap().len(), 1);
 
-    // Sent on its own, not with text or a picture.
     let (status, message) = call(
         &app,
         "POST",
@@ -1151,51 +938,25 @@ async fn anyone_can_make_stickers_and_send_them() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Only the maker or an admin deletes it. Old messages keep showing it.
-    let (_, other) = raw(
-        &app,
-        "POST",
-        "/api/stickers?name=mine",
-        Some(&alice),
-        png(50),
-    )
-    .await;
+    let (_, other) = raw(&app, "POST", "/api/stickers?name=mine", Some(&alice), png(50)).await;
     let other_id = other["id"].as_i64().unwrap();
     let (carol, _) = register(&app, "carol").await;
     assert_eq!(
-        call(
-            &app,
-            "DELETE",
-            &format!("/api/stickers/{id}"),
-            Some(&carol),
-            None
-        )
-        .await
-        .0,
+        call(&app, "DELETE", &format!("/api/stickers/{id}"), Some(&carol), None)
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        call(
-            &app,
-            "DELETE",
-            &format!("/api/stickers/{id}"),
-            Some(&bob),
-            None
-        )
-        .await
-        .0,
+        call(&app, "DELETE", &format!("/api/stickers/{id}"), Some(&bob), None)
+            .await
+            .0,
         StatusCode::OK
     );
     assert_eq!(
-        call(
-            &app,
-            "DELETE",
-            &format!("/api/stickers/{other_id}"),
-            Some(&alice),
-            None
-        )
-        .await
-        .0,
+        call(&app, "DELETE", &format!("/api/stickers/{other_id}"), Some(&alice), None)
+            .await
+            .0,
         StatusCode::OK
     );
     let (_, stickers) = call(&app, "GET", "/api/stickers", Some(&alice), None).await;
@@ -1208,11 +969,7 @@ async fn anyone_can_make_stickers_and_send_them() {
         Some(serde_json::json!({ "stickerId": id })),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "a deleted sticker cannot be sent"
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a deleted sticker cannot be sent");
     let (_, history) = call(&app, "GET", &path, Some(&alice), None).await;
     assert_eq!(history["messages"][0]["sticker"]["name"], "wave");
 }
@@ -1231,28 +988,70 @@ async fn emoji_have_one_name_each_and_only_their_maker_or_an_admin_removes_them(
     assert_eq!((status, made["name"].as_str()), (StatusCode::OK, Some("party_1")));
     assert_eq!(make(eve.clone(), "party_1", png(10)).await.0, StatusCode::CONFLICT);
     for bad in ["x", "two%20words", "caf%C3%A9", "a:b", &"a".repeat(33)] {
-        assert_eq!(make(eve.clone(), bad, png(10)).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(
+            make(eve.clone(), bad, png(10)).await.0,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
     }
-    assert_eq!(make(eve.clone(), "text", b"hello".to_vec()).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(make(eve.clone(), "big", png(crate::emojis::MAX_BYTES + 1)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        make(eve.clone(), "text", b"hello".to_vec()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        make(eve.clone(), "big", png(crate::emojis::MAX_BYTES + 1)).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
 
     let (_, list) = call(&app, "GET", "/api/channels", Some(&bob), None).await;
-    let general = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_i64().unwrap();
+    let general = list["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "text")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
     let say = Some(serde_json::json!({ "content": ":party_1:" }));
-    let (_, message) = call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&bob), say).await;
+    let (_, message) = call(
+        &app,
+        "POST",
+        &format!("/api/channels/{general}/messages"),
+        Some(&bob),
+        say,
+    )
+    .await;
     let reaction = format!("/api/messages/{}/reaction", message["id"]);
     let with = format!("emo:{}", made["mediaId"].as_str().unwrap());
     let react = |on: bool| Some(serde_json::json!({ "emoji": with, "on": on }));
-    assert_eq!(call(&app, "PUT", &reaction, Some(&eve), react(true)).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, "PUT", &reaction, Some(&eve), react(true)).await.0,
+        StatusCode::OK
+    );
 
     let uri = format!("/api/emojis/{}", made["id"]);
-    assert_eq!(call(&app, "DELETE", &uri, Some(&eve), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call(&app, "DELETE", &uri, Some(&eve), None).await.0,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(call(&app, "DELETE", &uri, Some(&admin), None).await.0, StatusCode::OK);
-    assert_eq!(call(&app, "DELETE", &uri, Some(&admin), None).await.0, StatusCode::NOT_FOUND);
-    // The reaction stays and can be taken back, but nobody can add it now
-    assert_eq!(call(&app, "PUT", &reaction, Some(&bob), react(true)).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(call(&app, "PUT", &reaction, Some(&eve), react(false)).await.0, StatusCode::OK);
-    assert_eq!(make(eve, "party_1", png(10)).await.0, StatusCode::OK, "the name is free again");
+    assert_eq!(
+        call(&app, "DELETE", &uri, Some(&admin), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(&app, "PUT", &reaction, Some(&bob), react(true)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, "PUT", &reaction, Some(&eve), react(false)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        make(eve, "party_1", png(10)).await.0,
+        StatusCode::OK,
+        "the name is free again"
+    );
     let (_, list) = call(&app, "GET", "/api/emojis", Some(&bob), None).await;
     assert_eq!(list["emojis"].as_array().unwrap().len(), 1);
 }
@@ -1271,11 +1070,17 @@ async fn files_open_only_for_those_who_can_see_where_they_are() {
         async move { call(&app, method, &uri, Some(&who), (!body.is_null()).then_some(body)).await }
     };
     let gif = || async {
-        let (status, made) = raw(&app, "POST", "/api/media?name=a.gif", Some(&bob), [&b"GIF89a"[..], &[0; 40]].concat()).await;
+        let (status, made) = raw(
+            &app,
+            "POST",
+            "/api/media?name=a.gif",
+            Some(&bob),
+            [&b"GIF89a"[..], &[0; 40]].concat(),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{made}");
         made["id"].as_str().unwrap().to_owned()
     };
-    // Who of the admin, Bob, Cat and Eve can open it
     let open = |id: String| {
         let who = [&admin, &bob, &cat, &eve].map(Clone::clone);
         let ask = &ask;
@@ -1291,39 +1096,87 @@ async fn files_open_only_for_those_who_can_see_where_they_are() {
             can
         }
     };
-    let post = |channel: i64, who: &str, id: &str| ask("POST", format!("/api/channels/{channel}/messages"), who, json!({ "attachmentId": id }));
+    let post = |channel: i64, who: &str, id: &str| {
+        ask(
+            "POST",
+            format!("/api/channels/{channel}/messages"),
+            who,
+            json!({ "attachmentId": id }),
+        )
+    };
 
     let secret = gif().await;
-    assert_eq!(open(secret.clone()).await, [false, true, false, false], "only its owner before it is sent");
+    assert_eq!(
+        open(secret.clone()).await,
+        [false, true, false, false],
+        "only its owner before it is sent"
+    );
     let (_, dm) = ask("POST", "/api/dms".into(), &bob, json!({ "userId": cat_id })).await;
     let dm = dm["id"].as_i64().unwrap();
     let (status, sent) = post(dm, &bob, &secret).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
-    assert_eq!(open(secret.clone()).await, [false, true, true, false], "not even admins read direct messages");
+    assert_eq!(
+        open(secret.clone()).await,
+        [false, true, true, false],
+        "not even admins read direct messages"
+    );
 
-    // Eve knows the id. No other way of using it gets her in.
     let (_, list) = ask("GET", "/api/channels".into(), &eve, Value::Null).await;
-    let general = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_i64().unwrap();
+    let general = list["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "text")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
     assert_eq!(post(general, &eve, &secret).await.0, StatusCode::BAD_REQUEST);
-    let (_, hers) = ask("POST", format!("/api/channels/{general}/messages"), &eve, json!({ "content": "hi" })).await;
-    let react = |who: &str, message: &Value, id: &str| ask("PUT", format!("/api/messages/{message}/reaction"), who, json!({ "emoji": format!("gif:{id}"), "on": true }));
+    let (_, hers) = ask(
+        "POST",
+        format!("/api/channels/{general}/messages"),
+        &eve,
+        json!({ "content": "hi" }),
+    )
+    .await;
+    let react = |who: &str, message: &Value, id: &str| {
+        ask(
+            "PUT",
+            format!("/api/messages/{message}/reaction"),
+            who,
+            json!({ "emoji": format!("gif:{id}"), "on": true }),
+        )
+    };
     assert_eq!(react(&eve, &hers["id"], &secret).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(open(secret.clone()).await, [false, true, true, false]);
 
-    // Deleting the message closes it again, and showing it to everyone opens it to everyone
-    assert_eq!(ask("DELETE", format!("/api/messages/{}", sent["id"]), &bob, Value::Null).await.0, StatusCode::OK);
+    assert_eq!(
+        ask("DELETE", format!("/api/messages/{}", sent["id"]), &bob, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
     assert_eq!(open(secret.clone()).await, [false, true, false, false]);
     assert_eq!(react(&bob, &hers["id"], &secret).await.0, StatusCode::OK);
     assert_eq!(open(secret).await, [true; 4]);
     let public = gif().await;
     post(general, &bob, &public).await;
     assert_eq!(open(public.clone()).await, [true; 4]);
-    assert_eq!(post(general, &eve, &public).await.0, StatusCode::OK, "a shared GIF can be sent again");
+    assert_eq!(
+        post(general, &eve, &public).await.0,
+        StatusCode::OK,
+        "a shared GIF can be sent again"
+    );
 
-    // A private channel: its people and admins, for as long as they are in it
     let (_, room) = ask("POST", "/api/channels".into(), &admin, json!({ "name": "planning" })).await;
     let room = room["id"].as_i64().unwrap();
-    let members = |ids: Value| ask("PATCH", format!("/api/channels/{room}/access"), &admin, json!({ "private": true, "members": ids }));
+    let members = |ids: Value| {
+        ask(
+            "PATCH",
+            format!("/api/channels/{room}/access"),
+            &admin,
+            json!({ "private": true, "members": ids }),
+        )
+    };
     assert_eq!(members(json!([bob_id, cat_id])).await.0, StatusCode::OK);
     let planned = gif().await;
     assert_eq!(post(room, &bob, &planned).await.0, StatusCode::OK);
@@ -1331,17 +1184,45 @@ async fn files_open_only_for_those_who_can_see_where_they_are() {
     assert_eq!(members(json!([bob_id, eve_id])).await.0, StatusCode::OK);
     assert_eq!(open(planned).await, [true, true, false, true]);
 
-    // A private server: its people, and not admins
-    let (_, server) = ask("POST", "/api/servers".into(), &bob, json!({ "name": "Cabin", "members": [cat_id] })).await;
+    let (_, server) = ask(
+        "POST",
+        "/api/servers".into(),
+        &bob,
+        json!({ "name": "Cabin", "members": [cat_id] }),
+    )
+    .await;
     let server = server["server"]["id"].as_i64().unwrap();
-    let (status, den) = ask("POST", format!("/api/servers/{server}/channels"), &bob, json!({ "name": "den", "kind": "text" })).await;
+    let (status, den) = ask(
+        "POST",
+        format!("/api/servers/{server}/channels"),
+        &bob,
+        json!({ "name": "den", "kind": "text" }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{den}");
     let (_, list) = ask("GET", "/api/channels".into(), &bob, Value::Null).await;
-    let den = list["channels"].as_array().unwrap().iter().find(|c| c["name"] == "den").unwrap()["id"].as_i64().unwrap();
+    let den = list["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "den")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
     let cabin = gif().await;
     assert_eq!(post(den, &bob, &cabin).await.0, StatusCode::OK);
     assert_eq!(open(cabin.clone()).await, [false, true, true, false]);
-    assert_eq!(ask("DELETE", format!("/api/servers/{server}/members/{cat_id}"), &bob, Value::Null).await.0, StatusCode::OK);
+    assert_eq!(
+        ask(
+            "DELETE",
+            format!("/api/servers/{server}/members/{cat_id}"),
+            &bob,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     assert_eq!(open(cabin).await, [false, true, false, false]);
 }
 
@@ -1355,7 +1236,6 @@ async fn uploads_at_the_same_time_count_together() {
     let send = |mb: usize| raw(&app, "POST", "/api/media", Some(&ben), vec![7; mb << 20]);
     // One that is too big by itself is refused, without stopping everyone else
     assert_eq!(send(3).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-    // What is given back does not count
     {
         let mut failed = burst::Counted::start(&chat, true).await.unwrap();
         assert_eq!(failed.add(2 << 20), 2 << 20);
@@ -1366,7 +1246,11 @@ async fn uploads_at_the_same_time_count_together() {
     assert_eq!(send(1).await.0, StatusCode::OK);
     assert_eq!(slow.add(1), (2 << 20) + 1);
     assert_eq!(send(1).await.0, StatusCode::LOCKED);
-    assert_eq!(std::fs::read_dir(&chat.media_dir).unwrap().count(), 1, "only the one that arrived is kept");
+    assert_eq!(
+        std::fs::read_dir(&chat.media_dir).unwrap().count(),
+        1,
+        "only the one that arrived is kept"
+    );
     let _ = std::fs::remove_dir_all(&chat.media_dir);
 }
 
@@ -1377,19 +1261,60 @@ async fn what_people_delete_goes_for_good_after_a_day() {
     let app = router(Arc::new(AppState { chat: chat.clone() }));
     let (ann, _) = register(&app, "ann").await;
     let (_, list) = call(&app, "GET", "/api/channels", Some(&ann), None).await;
-    let general = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].clone();
+    let general = list["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "text")
+        .unwrap()["id"]
+        .clone();
     let path = format!("/api/channels/{general}/messages");
     let mut sent = vec![];
     for name in ["gone", "kept"] {
-        let (_, file) = raw(&app, "POST", &format!("/api/media?name={name}.zip"), Some(&ann), vec![5; 10]).await;
-        let (_, m) = call(&app, "POST", &path, Some(&ann), Some(serde_json::json!({ "content": name, "attachmentId": file["id"] }))).await;
-        sent.push((m["id"].as_i64().unwrap(), chat.media_dir.join(file["id"].as_str().unwrap())));
+        let (_, file) = raw(
+            &app,
+            "POST",
+            &format!("/api/media?name={name}.zip"),
+            Some(&ann),
+            vec![5; 10],
+        )
+        .await;
+        let (_, m) = call(
+            &app,
+            "POST",
+            &path,
+            Some(&ann),
+            Some(serde_json::json!({ "content": name, "attachmentId": file["id"] })),
+        )
+        .await;
+        sent.push((
+            m["id"].as_i64().unwrap(),
+            chat.media_dir.join(file["id"].as_str().unwrap()),
+        ));
     }
-    assert_eq!(call(&app, "DELETE", &format!("/api/messages/{}", sent[0].0), Some(&ann), None).await.0, StatusCode::OK);
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/api/messages/{}", sent[0].0),
+            Some(&ann),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let now = db::now_ms();
-    assert_eq!(retention::purge(&chat, now).await.unwrap(), retention::Purged::default(), "not at once");
+    assert_eq!(
+        retention::purge(&chat, now).await.unwrap(),
+        retention::Purged::default(),
+        "not at once"
+    );
     let mut events = chat.hub.subscribe();
-    assert_eq!(retention::purge(&chat, now + 25 * 3_600_000).await.unwrap(), retention::Purged { messages: 1, files: 1 });
+    assert_eq!(
+        retention::purge(&chat, now + 25 * 3_600_000).await.unwrap(),
+        retention::Purged { messages: 1, files: 1 }
+    );
     assert!(events.try_recv().is_err(), "the apps have nothing to forget");
     assert_eq!((sent[0].1.exists(), sent[1].1.exists()), (false, true));
     let _ = std::fs::remove_dir_all(&chat.media_dir);
