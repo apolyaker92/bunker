@@ -262,13 +262,14 @@ async fn pictures_and_gifs_attach_to_messages_and_only_to_their_sender() {
     assert_eq!(up["mime"], "image/gif");
     let media_id = up["id"].as_str().unwrap().to_owned();
 
-    // The picture is served back with its real type, to signed-in people only.
+    // Before it is sent, only its sender can open it. It is served with its real type.
+    assert_eq!(call(&app, "GET", &format!("/api/media/{media_id}"), Some(&bob), None).await.0, StatusCode::NOT_FOUND);
     let response = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri(format!("/api/media/{media_id}"))
-                .header("authorization", format!("Bearer {bob}"))
+                .header("authorization", format!("Bearer {alice}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1650,4 +1651,96 @@ async fn emoji_have_one_name_each_and_only_their_maker_or_an_admin_removes_them(
     assert_eq!(make(eve, "party_1", png(10)).await.0, StatusCode::OK, "the name is free again");
     let (_, list) = call(&app, "GET", "/api/emojis", Some(&bob), None).await;
     assert_eq!(list["emojis"].as_array().unwrap().len(), 1);
+}
+
+/// Knowing a file's id is not enough to open it, post it again, react with it or make it a favorite.
+#[tokio::test]
+async fn files_open_only_for_those_who_can_see_where_they_are() {
+    use serde_json::{Value, json};
+    let app = chat_app().await;
+    let (admin, _) = register(&app, "alice").await;
+    let (bob, bob_id) = register(&app, "bob").await;
+    let (cat, cat_id) = register(&app, "cat").await;
+    let (eve, eve_id) = register(&app, "eve").await;
+    let ask = |method: &'static str, uri: String, who: &str, body: Value| {
+        let (app, who) = (app.clone(), who.to_owned());
+        async move { call(&app, method, &uri, Some(&who), (!body.is_null()).then_some(body)).await }
+    };
+    let gif = || async {
+        let (status, made) = raw(&app, "POST", "/api/media?name=a.gif", Some(&bob), [&b"GIF89a"[..], &[0; 40]].concat()).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        made["id"].as_str().unwrap().to_owned()
+    };
+    // Who of the admin, Bob, Cat and Eve can open it
+    let open = |id: String| {
+        let who = [&admin, &bob, &cat, &eve].map(Clone::clone);
+        let ask = &ask;
+        async move {
+            let mut can = vec![];
+            for w in &who {
+                can.push(match ask("GET", format!("/api/media/{id}"), w, Value::Null).await.0 {
+                    StatusCode::OK => true,
+                    StatusCode::NOT_FOUND => false,
+                    other => panic!("{other}"),
+                });
+            }
+            can
+        }
+    };
+    let post = |channel: i64, who: &str, id: &str| ask("POST", format!("/api/channels/{channel}/messages"), who, json!({ "attachmentId": id }));
+
+    let secret = gif().await;
+    assert_eq!(open(secret.clone()).await, [false, true, false, false], "only its owner before it is sent");
+    let (_, dm) = ask("POST", "/api/dms".into(), &bob, json!({ "userId": cat_id })).await;
+    let dm = dm["id"].as_i64().unwrap();
+    let (status, sent) = post(dm, &bob, &secret).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(open(secret.clone()).await, [false, true, true, false], "not even admins read direct messages");
+
+    // Eve knows the id. No other way of using it gets her in.
+    let (_, list) = ask("GET", "/api/channels".into(), &eve, Value::Null).await;
+    let general = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_i64().unwrap();
+    assert_eq!(post(general, &eve, &secret).await.0, StatusCode::BAD_REQUEST);
+    let (_, hers) = ask("POST", format!("/api/channels/{general}/messages"), &eve, json!({ "content": "hi" })).await;
+    let react = |who: &str, message: &Value, id: &str| ask("PUT", format!("/api/messages/{message}/reaction"), who, json!({ "emoji": format!("gif:{id}"), "on": true }));
+    assert_eq!(react(&eve, &hers["id"], &secret).await.0, StatusCode::BAD_REQUEST);
+    for who in [&eve, &cat] {
+        // Cat can see it, but that would show it to everyone by accident
+        assert_eq!(ask("POST", "/api/gifs/favorites".into(), who, json!({ "mediaId": secret })).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(open(secret.clone()).await, [false, true, true, false]);
+
+    // Deleting the message closes it again, and showing it to everyone opens it to everyone
+    assert_eq!(ask("DELETE", format!("/api/messages/{}", sent["id"]), &bob, Value::Null).await.0, StatusCode::OK);
+    assert_eq!(open(secret.clone()).await, [false, true, false, false]);
+    assert_eq!(react(&bob, &hers["id"], &secret).await.0, StatusCode::OK);
+    assert_eq!(open(secret).await, [true; 4]);
+    let public = gif().await;
+    post(general, &bob, &public).await;
+    assert_eq!(open(public.clone()).await, [true; 4]);
+    assert_eq!(post(general, &eve, &public).await.0, StatusCode::OK, "a shared GIF can be sent again");
+
+    // A private channel: its people and admins, for as long as they are in it
+    let (_, room) = ask("POST", "/api/channels".into(), &admin, json!({ "name": "planning" })).await;
+    let room = room["id"].as_i64().unwrap();
+    let members = |ids: Value| ask("PATCH", format!("/api/channels/{room}/access"), &admin, json!({ "private": true, "members": ids }));
+    assert_eq!(members(json!([bob_id, cat_id])).await.0, StatusCode::OK);
+    let planned = gif().await;
+    assert_eq!(post(room, &bob, &planned).await.0, StatusCode::OK);
+    assert_eq!(open(planned.clone()).await, [true, true, true, false]);
+    assert_eq!(members(json!([bob_id, eve_id])).await.0, StatusCode::OK);
+    assert_eq!(open(planned).await, [true, true, false, true]);
+
+    // A private server: its people, and not admins
+    let (_, server) = ask("POST", "/api/servers".into(), &bob, json!({ "name": "Cabin", "members": [cat_id] })).await;
+    let server = server["server"]["id"].as_i64().unwrap();
+    let (status, den) = ask("POST", format!("/api/servers/{server}/channels"), &bob, json!({ "name": "den", "kind": "text" })).await;
+    assert_eq!(status, StatusCode::OK, "{den}");
+    let (_, list) = ask("GET", "/api/channels".into(), &bob, Value::Null).await;
+    let den = list["channels"].as_array().unwrap().iter().find(|c| c["name"] == "den").unwrap()["id"].as_i64().unwrap();
+    let cabin = gif().await;
+    assert_eq!(post(den, &bob, &cabin).await.0, StatusCode::OK);
+    assert_eq!(open(cabin.clone()).await, [false, true, true, false]);
+    assert_eq!(ask("DELETE", format!("/api/servers/{server}/members/{cat_id}"), &bob, Value::Null).await.0, StatusCode::OK);
+    assert_eq!(open(cabin).await, [false, true, false, false]);
 }

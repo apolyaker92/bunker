@@ -238,8 +238,8 @@ pub struct FavoriteRequest {
 }
 
 /// `POST /api/gifs/favorites`: adds a GIF to everyone's "Shared here" list. It must
-/// be one you uploaded or one that is already shared, so nobody can publish
-/// someone else's private upload.
+/// be one you uploaded or one that everyone can see already, so nobody can publish
+/// a GIF from a private chat.
 pub async fn add_favorite(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -265,7 +265,8 @@ pub async fn add_favorite(
     let mut allowed = row.get::<i64, _>("created_by") == user.id;
     if !allowed {
         allowed = sqlx::query(
-            "SELECT 1 FROM messages WHERE attachment_id = ?1 AND deleted_at IS NULL \
+            "SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id \
+             WHERE m.attachment_id = ?1 AND m.deleted_at IS NULL AND c.private = 0 AND c.dm = 0 \
              UNION SELECT 1 FROM gif_favorites WHERE media_id = ?1 LIMIT 1",
         )
         .bind(&request.media_id)

@@ -92,6 +92,30 @@ pub async fn ensure_read(
     }
 }
 
+/// Whether this person may open a file: their own, one that is for everyone (a sticker, an emoji, a favorite
+/// GIF), or one in a message or reaction that they can see now. The rules for channels are those of `ensure_read`.
+pub async fn may_open(chat: &Chat, user: &AuthUser, media_id: &str) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM media a WHERE a.id = ?1 AND (a.kind = 'sticker' OR a.created_by = ?2 \
+           OR EXISTS (SELECT 1 FROM gif_favorites WHERE media_id = ?1) \
+           OR EXISTS (SELECT 1 FROM channels c WHERE c.id IN ( \
+                SELECT channel_id FROM messages WHERE attachment_id = ?1 AND deleted_at IS NULL \
+                UNION SELECT m.channel_id FROM reactions r JOIN messages m ON m.id = r.message_id \
+                  WHERE r.emoji = 'gif:' || ?1 AND m.deleted_at IS NULL) \
+              AND CASE \
+                WHEN c.server_id IS NOT NULL THEN EXISTS (SELECT 1 FROM server_members s WHERE s.server_id = c.server_id AND s.user_id = ?2) \
+                WHEN c.private = 0 AND c.dm = 0 THEN 1 \
+                ELSE EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.user_id = ?2) OR (c.dm = 0 AND ?3) \
+              END)))",
+    )
+    .bind(media_id)
+    .bind(user.id)
+    .bind(user.role == "admin")
+    .fetch_one(&chat.db)
+    .await
+    .map_err(internal)
+}
+
 /// A text channel this person may see (messages live only in text channels).
 pub async fn ensure_text(
     chat: &Chat,

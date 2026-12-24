@@ -330,19 +330,22 @@ fn encode_name(name: &str) -> String {
         .collect()
 }
 
-/// `GET /api/media/{id}`: the file itself. Pictures, and audio and video the app
+/// `GET /api/media/{id}`: the file itself, for those who can see where it was posted. Pictures, and audio and video the app
 /// plays in place (with `Range` support, so seeking works), are shown inline;
 /// anything else is always a download, never opened by the app. Cached for good,
 /// since a file never changes under its id.
 pub async fn fetch(
     State(state): State<Arc<AppState>>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let chat = chat(&state);
     let missing = || ApiError(StatusCode::NOT_FOUND, "No such file.");
     if id.len() != 32 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(missing());
+    }
+    if !crate::access::may_open(chat, &user, &id).await? {
         return Err(missing());
     }
     let row = sqlx::query(
@@ -707,35 +710,14 @@ pub async fn react(
     let channel = crate::access::ensure_read(chat, &user, channel_id).await?;
     crate::pins::ensure_may_touch(&channel, &user)?;
 
-    // A GIF reaction names a GIF that is already on the server: one you uploaded
-    // for it, one in a message, or one in the shared list.
+    // A GIF reaction names a GIF that is already on the server and that you can open yourself.
     if let (Some(media_id), true) = (gif, request.on) {
-        let row = sqlx::query(
-            "SELECT created_by FROM media WHERE id = ? AND kind = 'attachment' \
-             AND mime = 'image/gif'",
-        )
-        .bind(media_id)
-        .fetch_optional(&chat.db)
-        .await
-        .map_err(internal)?
-        .ok_or(ApiError(
-            StatusCode::BAD_REQUEST,
-            "That GIF cannot be used.",
-        ))?;
-        let mut allowed = row.get::<i64, _>("created_by") == user.id;
-        if !allowed {
-            allowed = sqlx::query(
-                "SELECT 1 FROM messages WHERE attachment_id = ?1 AND deleted_at IS NULL \
-                 UNION SELECT 1 FROM gif_favorites WHERE media_id = ?1 \
-                 UNION SELECT 1 FROM reactions WHERE emoji = 'gif:' || ?1 LIMIT 1",
-            )
+        let gif = sqlx::query("SELECT 1 FROM media WHERE id = ? AND kind = 'attachment' AND mime = 'image/gif'")
             .bind(media_id)
             .fetch_optional(&chat.db)
             .await
-            .map_err(internal)?
-            .is_some();
-        }
-        if !allowed {
+            .map_err(internal)?;
+        if gif.is_none() || !crate::access::may_open(chat, &user, media_id).await? {
             return Err(ApiError(StatusCode::BAD_REQUEST, "No such GIF."));
         }
     }

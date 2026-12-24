@@ -973,27 +973,14 @@ pub async fn send(
         }
     }
     if let Some(id) = &request.attachment_id {
-        let found =
-            sqlx::query("SELECT kind, created_by FROM media WHERE id = ? ")
-                .bind(id)
-                .fetch_optional(&chat.db)
-                .await
-                .map_err(internal)?;
-        // Your own upload, or one that has already been posted (so a GIF
-        // someone shared can be sent again from the GIF browser).
-        let mut usable = false;
-        if let Some(row) = found.filter(|row| row.get::<String, _>("kind") == "attachment") {
-            usable = row.get::<i64, _>("created_by") == user.id;
-            if !usable {
-                usable = sqlx::query("SELECT 1 FROM messages WHERE attachment_id = ? LIMIT 1")
-                    .bind(id)
-                    .fetch_optional(&chat.db)
-                    .await
-                    .map_err(internal)?
-                    .is_some();
-            }
-        }
-        if !usable {
+        // Your own upload, or one you can open (so a GIF someone shared can be
+        // sent again from the GIF browser).
+        let found = sqlx::query("SELECT 1 FROM media WHERE id = ? AND kind = 'attachment'")
+            .bind(id)
+            .fetch_optional(&chat.db)
+            .await
+            .map_err(internal)?;
+        if found.is_none() || !crate::access::may_open(chat, &user, id).await? {
             return Err(ApiError(StatusCode::BAD_REQUEST, "No such attachment."));
         }
     }
