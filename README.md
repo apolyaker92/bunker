@@ -11,7 +11,8 @@ yet, so for now all rights are reserved.
 ## Set up a server
 
 You need [Rust](https://rustup.rs) 1.92 or newer, and `protoc` from [Protocol Buffers](https://protobuf.dev/installation/)
-for the client. The first build takes several minutes.
+for the client. On Ubuntu or Debian the server also needs `sudo apt install build-essential`. The first build takes
+several minutes.
 
 ```powershell
 cargo run --release -p bunker-server
@@ -35,6 +36,8 @@ cargo run --release -p bunker
 ```
 
 Everything is kept in the folder `data`. Stop the server and copy that folder to make a backup.
+
+**On a Linux computer without a screen**, see [Running it as a service](docs/HOSTING.md#running-it-as-a-service).
 
 **[For people on the internet](docs/HOSTING.md)** you also need a domain and a certificate.
 
@@ -66,14 +69,14 @@ then shows that setting as fixed.
 | `CHAT_TRUST_PROXY` | `1` when a reverse proxy on another computer sets `X-Forwarded-For` | Only one on this computer is believed |
 | `CHAT_NO_BROWSER` | Any value: don't open the setup page | It opens when started in a terminal |
 | `LIVEKIT_KEYS` | `key: secret` of a LiveKit server you run yourself | Set in the dashboard |
-| `LIVEKIT_PUBLIC_URL`, `LIVEKIT_PORT` | Where clients find LiveKit | The server's own address, port 7880 |
+| `LIVEKIT_PUBLIC_URL`, `LIVEKIT_PORT` | Where clients find LiveKit | The server's own address, port 7880. Sound and video use the next two ports |
 | `GIPHY_API_KEY` | Turns on GIF search | Off |
 
 ## What works
 
 | | Server | Client |
 | --- | --- | --- |
-| Accounts with invite codes, profile pictures | Yes | Sign in, sign up, shows pictures |
+| Accounts with invite codes, profile pictures | Yes | Yes |
 | Channels, private servers, direct messages, unread counts | Yes | Yes |
 | Writing, history, live updates | Yes | Yes |
 | Replies, edits, deleting, reactions, polls, stickers | Yes | Yes; making polls and sending stickers, not yet |
@@ -84,7 +87,7 @@ then shows that setting as fixed.
 | Setup and an admin dashboard | Yes, in the browser | The dashboard |
 | Search, pins | Yes | Not yet |
 
-It has only been built and tried on Windows.
+The client has only been built and tried on Windows, the server on Windows and Ubuntu 24.04.
 
 ## Working on it
 

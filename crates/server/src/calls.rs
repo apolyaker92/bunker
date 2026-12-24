@@ -25,10 +25,12 @@ pub fn program(chat: &Chat) -> Option<PathBuf> {
 /// LiveKit's settings file. JSON is YAML too, so nothing in it needs care with quotes.
 fn config(s: &Settings) -> Option<String> {
     let v = s.voice.as_ref()?;
+    // The two ports after LiveKit's own, so that another LiveKit on this computer is no problem
+    let (tcp, udp) = (v.livekit_port + 1, v.livekit_port + 2);
     let mut all = serde_json::json!({
         "port": v.livekit_port,
         // On the internet people have to be told the address the outside sees
-        "rtc": { "tcp_port": if s.other_computers() || v.public_url.is_some() { 7881 } else { 0 }, "udp_port": 7882, "use_external_ip": v.public_url.is_some() },
+        "rtc": { "tcp_port": if s.other_computers() || v.public_url.is_some() { tcp } else { 0 }, "udp_port": udp, "use_external_ip": v.public_url.is_some() },
         "keys": { &v.api_key: &v.api_secret },
     });
     if !s.other_computers() || v.public_url.as_ref().is_some_and(|url| url.starts_with("wss:")) {
@@ -124,18 +126,19 @@ mod tests {
 
     #[test]
     fn the_call_server_is_as_open_as_this_one() {
-        let with = |addr: &str, url: Option<&str>| {
+        let with = |addr: &str, url: Option<&str>, port: u16| {
             let mut s = Settings::plain("x".into());
             assert!(config(&s).is_none(), "no keys, no calls");
             s.addr = addr.parse().unwrap();
-            s.voice = Some(crate::voice::VoiceConfig { api_key: "k".into(), api_secret: "s: \"quoted\"".into(), public_url: url.map(Into::into), livekit_port: 7880 });
+            s.voice = Some(crate::voice::VoiceConfig { api_key: "k".into(), api_secret: "s: \"quoted\"".into(), public_url: url.map(Into::into), livekit_port: port });
             let all: serde_json::Value = serde_json::from_str(&config(&s).unwrap()).unwrap();
             assert_eq!(all["keys"]["k"], "s: \"quoted\"");
+            assert_eq!((&all["port"], &all["rtc"]["udp_port"]), (&port.into(), &(port + 2).into()));
             (all["bind_addresses"].is_array(), all["rtc"]["tcp_port"].as_i64().unwrap(), all["rtc"]["use_external_ip"].as_bool().unwrap())
         };
-        assert_eq!(with("127.0.0.1:1", None), (true, 0, false));
-        assert_eq!(with("0.0.0.0:1", None), (false, 7881, false));
-        assert_eq!(with("127.0.0.1:1", Some("wss://calls.example.com")), (true, 7881, true));
-        assert_eq!(with("0.0.0.0:1", Some("ws://calls.example.com")), (false, 7881, true));
+        assert_eq!(with("127.0.0.1:1", None, 7880), (true, 0, false));
+        assert_eq!(with("0.0.0.0:1", None, 17880), (false, 17881, false));
+        assert_eq!(with("127.0.0.1:1", Some("wss://calls.example.com"), 7880), (true, 7881, true));
+        assert_eq!(with("0.0.0.0:1", Some("ws://calls.example.com"), 7880), (false, 7881, true));
     }
 }

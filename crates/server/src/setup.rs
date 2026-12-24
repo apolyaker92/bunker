@@ -109,7 +109,9 @@ pub async fn finish(State(state): State<Arc<AppState>>, address: ClientAddress, 
     }
     let mut new = std::collections::HashMap::from([("name", request.name)]);
     let port = chat.settings().addr.port();
-    if request.others != chat.settings().other_computers() {
+    // What the environment decides stays, and must not stop the rest from being kept
+    new.retain(|key, _| !chat.settings().is_fixed(key));
+    if request.others != chat.settings().other_computers() && !chat.settings().is_fixed("addr") {
         new.insert("addr", format!("{}:{port}", if request.others { "0.0.0.0" } else { "127.0.0.1" }));
     }
     let account = RegisterRequest::new(request.username, request.password, chat.settings().invite_code.clone());
@@ -133,7 +135,7 @@ fn require_admin(user: &AuthUser) -> Result<(), ApiError> {
 }
 
 /// This computer's address on its own network. Nothing is sent to find it out.
-fn network_address() -> Option<std::net::IpAddr> {
+pub fn network_address() -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;
     socket.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())

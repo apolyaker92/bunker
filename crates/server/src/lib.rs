@@ -243,7 +243,20 @@ pub async fn serve_in_memory(listener: tokio::net::TcpListener, invite: &str, vo
     Ok(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?)
 }
 
-/// Runs the server until Ctrl+C.
+/// Ctrl+C, or the system asking the server to stop.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut end) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = end.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Runs the server until it is asked to stop.
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let chat = Arc::new(open_chat().await?);
     let code = setup::offer(&chat).await;
@@ -262,6 +275,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(code) => {
             let url = format!("http://localhost:{port}/setup#{code}");
             println!("\nThis server is new. Set it up in a browser:\n\n    {url}\n");
+            // It may have no screen, or be looked at from elsewhere
+            let ip = if addr.ip().is_unspecified() { setup::network_address() } else { Some(addr.ip()) };
+            if let Some(ip) = ip.filter(|ip| !ip.is_loopback()) {
+                println!("or from another computer on your network:\n\n    http://{}/setup#{code}\n", SocketAddr::new(ip, port));
+            }
             // Someone is looking at this window, so it is most likely their own computer
             if std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::env::var_os("CHAT_NO_BROWSER").is_none() {
                 setup::open_browser(&url);
@@ -271,7 +289,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     retention::spawn(chat.clone());
     let calls = calls::keep(chat.clone());
-    let stop = tokio::signal::ctrl_c();
+    let stop = asked_to_stop();
     tokio::pin!(calls, stop);
     loop {
         println!("answering on {addr}");
@@ -280,7 +298,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let serve = axum::serve(quick, router.clone().into_make_service_with_connect_info::<SocketAddr>()).into_future();
         tokio::select! {
             done = serve => return Ok(done?),
-            _ = &mut stop => return Ok(()),
+            () = &mut stop => return Ok(()),
             () = &mut calls => {}
             // Whoever is connected stays connected
             () = chat.moved.notified() => {}

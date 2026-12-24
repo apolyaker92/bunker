@@ -98,7 +98,7 @@ impl Settings {
             return Err("The invite code needs 12 to 100 characters, so that nobody can guess it.");
         }
         let addr = Some(get("addr")).filter(|a| !a.is_empty()).unwrap_or(DEFAULT_ADDR);
-        let livekit_port = number("livekitPort", 7880, 65535, "The LiveKit port is a number up to 65535.")? as u16;
+        let livekit_port = number("livekitPort", 7880, 65533, "The LiveKit port is a number up to 65533.")? as u16;
         let url = get("livekitUrl");
         if !url.is_empty() && !reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "ws" | "wss") && u.has_host()) {
             return Err("LiveKit's address looks like wss://calls.example.com.");
@@ -124,6 +124,11 @@ impl Settings {
             run_livekit: get("livekitOwn") == "1",
             fixed,
         })
+    }
+
+    /// Whether the environment decides this one.
+    pub fn is_fixed(&self, key: &str) -> bool {
+        self.fixed.contains_key(key)
     }
 
     pub fn other_computers(&self) -> bool {
@@ -295,7 +300,7 @@ mod tests {
             ("maxUploadMb", "99999999999999999999"),
             ("livekitKeys", "no colon"),
             ("livekitUrl", "http://calls.example.com"),
-            ("livekitPort", "70000"),
+            ("livekitPort", "65534"),
             ("name", "a\nb"),
         ] {
             assert!(read(&[bad]).is_err(), "{bad:?}");

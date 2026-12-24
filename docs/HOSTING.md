@@ -44,3 +44,42 @@ These steps have not been tried on a public server yet.
 
 Keep a copy of the `data` folder somewhere else. It has the accounts, messages, files and settings, including the keys,
 so keep it private.
+
+## Running it as a service
+
+On Linux, systemd can keep the server running, also after a restart. Put `target/release/bunker-server`, and
+`livekit-server` if you want calls, in a folder `bunker` in your home folder. Then save this as
+`~/.config/systemd/user/bunker.service`:
+
+```ini
+[Unit]
+Description=Bunker chat server
+
+[Service]
+WorkingDirectory=%h/bunker
+Environment=CHAT_ADDR=0.0.0.0:3001
+ExecStart=%h/bunker/bunker-server
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+sudo loginctl enable-linger $USER
+systemctl --user daemon-reload
+systemctl --user enable --now bunker
+journalctl --user -u bunker
+```
+
+The last command shows the link to set the server up from another computer.
+
+If the computer has a firewall, let people in. For a home network with addresses like 192.168.1.x and `ufw`:
+
+```sh
+sudo ufw allow from 192.168.1.0/24 to any port 3001,7880,7881 proto tcp
+sudo ufw allow from 192.168.1.0/24 to any port 7882 proto udp
+```
+
+If another program already uses these ports, change the one in `CHAT_ADDR`, and add `LIVEKIT_PORT=17880` to that line.
+Sound and video then use 17881 (TCP) and 17882 (UDP).
