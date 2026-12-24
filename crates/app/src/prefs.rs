@@ -1,13 +1,33 @@
 //! What someone chose in the app on this computer. Losing it does no harm, so problems with the file are ignored.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// Which new messages make a sound.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Hear {
+    #[default]
+    All,
+    /// Mentions and direct messages.
+    Personal,
+    Nothing,
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Prefs {
     /// Take noise out of the microphone.
     pub noise_filter: bool,
+    pub hear: Hear,
+    /// How loud the app's own sounds are. 1 is as they were made.
+    pub sounds: f32,
+    /// Devices by their id. `None` is what the system uses.
+    pub mic: Option<String>,
+    pub speakers: Option<String>,
+    /// How loud people are in calls, by server and person. Those left out are at 1.
+    pub people: BTreeMap<String, f32>,
     /// Who signed in last, and where.
     pub server: String,
     pub user: String,
@@ -18,7 +38,17 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { noise_filter: true, server: String::new(), user: String::new(), file: None }
+        Self {
+            noise_filter: true,
+            hear: Hear::All,
+            sounds: 1.,
+            mic: None,
+            speakers: None,
+            people: BTreeMap::new(),
+            server: String::new(),
+            user: String::new(),
+            file: None,
+        }
     }
 }
 
@@ -55,6 +85,8 @@ fn choices_are_remembered() {
     let mut p = Prefs::load(file.clone());
     assert!(p.noise_filter, "on unless someone turns it off");
     p.noise_filter = false;
+    p.people.insert("http://a/1".into(), 0.5);
+    (p.hear, p.mic) = (Hear::Personal, Some("x".into()));
     p.save();
     assert_eq!(Prefs::load(file.clone()), p);
     std::fs::write(file.as_ref().unwrap(), "{\"noiseFilter\": 7").unwrap();

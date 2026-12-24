@@ -62,6 +62,8 @@ pub enum Command {
     Mute(bool),
     /// Whether noise is taken out of the microphone.
     Filter(bool),
+    /// How loud someone is, by their id.
+    Loud(String, f32),
     Share(Option<Pick>),
 }
 
@@ -188,9 +190,9 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
                 Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Video(t), publication, participant }) if publication.source() == TrackSource::Screenshare => {
                     shares.push(Shared { sid: publication.sid(), who: person(&Participant::Remote(participant), false), track: t.rtc_track() });
                 }
-                Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(t), publication, .. }) => if let Some(s) = &sound {
+                Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(t), publication, participant }) => if let Some(s) = &sound {
                     let (sid, others) = (publication.sid(), s.others.clone());
-                    hearing.insert(sid.clone(), Stop::new(tokio::spawn(hear(t, sid, others))));
+                    hearing.insert(sid.clone(), Stop::new(tokio::spawn(hear(t, sid, participant.identity().as_str().split('-').next().unwrap_or_default().to_owned(), others))));
                 },
                 Some(RoomEvent::TrackUnsubscribed { publication, .. }) => {
                     shares.retain(|s| s.sid != publication.sid());
@@ -213,6 +215,7 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
                     if let Some(s) = &sound { s.mute(on) }
                     if let Some(m) = &mic { if on { m.mute() } else { m.unmute() } }
                 }
+                Some(Command::Loud(who, loud)) => if let Some(s) = &sound { s.others.set_loud(who, loud) },
                 Some(Command::Filter(on)) => if let Some(s) = &sound { s.filter(on) },
                 Some(Command::Share(pick)) => {
                     stop_share(&me, &mut sending, &mut shares).await;
@@ -281,7 +284,7 @@ async fn watch(track: RtcVideoTrack, feed: Arc<Feed>) {
 }
 
 /// Hands what someone says to the speakers.
-async fn hear(track: RemoteAudioTrack, sid: TrackSid, others: Arc<crate::sound::Others>) {
+async fn hear(track: RemoteAudioTrack, sid: TrackSid, person: String, others: Arc<crate::sound::Others>) {
     /// Also when the task is stopped halfway.
     struct Gone(String, Arc<crate::sound::Others>);
     impl Drop for Gone {
@@ -292,7 +295,7 @@ async fn hear(track: RemoteAudioTrack, sid: TrackSid, others: Arc<crate::sound::
     let who = Gone(sid.to_string(), others);
     let mut frames = NativeAudioStream::new(track.rtc_track(), crate::sound::RATE as i32, 2);
     while let Some(f) = frames.next().await {
-        who.1.say(&who.0, &f.data);
+        who.1.say(&who.0, &person, &f.data);
     }
 }
 
@@ -574,7 +577,7 @@ mod tests {
                 }
             };
             let (track, sid) = tokio::time::timeout(Duration::from_secs(10), track).await.unwrap();
-            let task = Stop::new(tokio::spawn(hear(track, sid, others.clone())));
+            let task = Stop::new(tokio::spawn(hear(track, sid, "ann".into(), others.clone())));
             let mut out = vec![0.; 960];
             let mut loud = 0;
             let mut every = tokio::time::interval(Duration::from_millis(10));

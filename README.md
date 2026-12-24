@@ -5,8 +5,8 @@ server and the desktop client are both written in Rust.
 
 ![A channel](docs/shots/chat.png)
 
-It is early. The server is complete for what it does; the client is new and catching up with it. There is no licence
-yet, so for now all rights are reserved.
+It is early. The server is complete for what it does; the client is new and catching up with it. It is free to
+use, change and share, under the [MIT License](LICENSE).
 
 ## Set up a server
 
@@ -85,7 +85,9 @@ then shows that setting as fixed.
 | Noise filter for the microphone ([DPDFNet](crates/app/dpdfnet/README.md)) | Not needed | Yes, with a switch in calls |
 | Staying signed in, for 30 days at a time (the key is in the system's password store) | Yes | Yes |
 | Sounds for calls, new messages and the start, made for Bunker | Not needed | Yes |
-| Camera, sound from a shared screen, choosing devices, volume per person | Yes | Not yet |
+| Mentions with suggestions, and calling someone in a direct message | Yes | Yes |
+| Choosing the microphone and speakers, volume per person | Not needed | Yes |
+| Camera, sound from a shared screen | Yes | Not yet |
 | Custom emoji and GIFs, with search | Yes | Yes |
 | Setup and an admin dashboard | Yes, in the browser | The dashboard |
 | Search, pins | Yes | Not yet |
@@ -96,7 +98,7 @@ The client has only been built and tried on Windows, the server on Windows and U
 
 - `crates/server` is the server. `src/lib.rs` lists every route.
 - `crates/app` is the client, made with [iced](https://iced.rs). `net.rs` talks to the server, `voice.rs` has calls
-  and screen capture, `sound.rs` the microphone and speakers, `denoise.rs` the noise filter, `video.rs` the video surface, `art.rs` and `glyphs.rs` everything that is drawn, and `main.rs`
+  and screen capture, `sound.rs` the microphone and speakers, `denoise.rs` the noise filter, `options.rs` the settings, `video.rs` the video surface, `art.rs` and `glyphs.rs` everything that is drawn, and `main.rs`
   the app itself.
 - `cargo test --workspace` needs nothing else running. The client's tests start a real server and use the real
   interface.
@@ -106,4 +108,5 @@ The client has only been built and tried on Windows, the server on Windows and U
 - `bunker --shot <view> <file>` saves a picture of a view, and `bunker --guest <seconds> share` is someone to
   have a call with. The top of `main.rs` explains both.
 
+Bunker is under the [MIT License](LICENSE). The noise filter's model has [its own licence](crates/app/dpdfnet/README.md).
 The fonts are Archivo and Kode Mono, under the [SIL Open Font License](crates/app/fonts/OFL.txt).

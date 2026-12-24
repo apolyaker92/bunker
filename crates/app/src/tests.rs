@@ -469,9 +469,9 @@ fn emoji_are_found_in_a_text() {
     let e = |id, name: &str| Emoji { id, name: name.into(), media_id: String::new(), created_by: 1 };
     let all = [e(1, "party"), e(2, "ok_1")];
     let read = |s: &str| {
-        let show = |p: &Piece| match p { Piece::Text(s) => s.to_string(), Piece::Emoji(e) => format!("<{}>", e.id) };
+        let show = |p: &Piece| match p { Piece::Text(s) => s.to_string(), Piece::Emoji(e) => format!("<{}>", e.id), Piece::Name(_) => unreachable!() };
         let word = |w: &Vec<Piece>| w.iter().map(show).collect::<Vec<_>>().join("|");
-        pieces(s, &all).iter().map(|l| l.iter().map(word).collect::<Vec<_>>().join("_")).collect::<Vec<_>>().join("/")
+        pieces(s, &all, &[], false).iter().map(|l| l.iter().map(word).collect::<Vec<_>>().join("_")).collect::<Vec<_>>().join("/")
     };
     for (text, want) in [
         ("hi :party: you", "hi_<1>_you"),
@@ -910,12 +910,20 @@ fn pictures_of_the_dashboard() {
 }
 
 fn look(to: &std::path::Path, name: &str, app: &App, height: f32) {
+    look_at(to, name, app, height, None);
+}
+/// With the mouse somewhere.
+fn look_at(to: &std::path::Path, name: &str, app: &App, height: f32, mouse: Option<(f32, f32)>) {
     let settings = iced::Settings {
         fonts: vec![include_bytes!("../fonts/wide.ttf").into(), include_bytes!("../fonts/text.ttf").into(), include_bytes!("../fonts/text-bold.ttf").into(), include_bytes!("../fonts/mono.ttf").into()],
         default_font: TEXT,
         ..Default::default()
     };
     let mut ui = iced_test::Simulator::with_size(settings, (1280., height), app.view());
+    if let Some(at) = mouse {
+        ui.point_at(at);
+        ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: at.into() })]);
+    }
     assert!(ui.snapshot(&Theme::Light).unwrap().matches_image(to.join(name)).unwrap(), "remove the old pictures first");
 }
 
@@ -1010,6 +1018,7 @@ fn pictures_of_a_call() {
     let (rt, at) = server(None);
     let mut ann = in_call(&rt, &at);
     look(&to, "call-on", &ann.app, 800.);
+    look_at(&to, "call-volume", &ann.app, 800., Some((500., 300.)));
     ann.does(Message::Noise);
     look(&to, "call-off", &ann.app, 800.);
 }
@@ -1100,4 +1109,164 @@ fn people_stay_signed_in() {
 #[test]
 fn the_window_has_an_icon() {
     assert!(icon().is_some());
+}
+
+#[test]
+fn people_call_on_each_other_by_name() {
+    let (rt, at) = server(None);
+    // The first one to join is an admin
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let mut bea = Person::joins(&rt, &at, "bea");
+    ann.until("everyone is there", |a| a.home.as_ref().unwrap().users.len() == 3);
+    let offered = |p: &Person| p.home().suggested().map(|s| s.1.iter().map(|n| n.0.to_owned()).collect::<Vec<_>>()).unwrap_or_default();
+    ann.writes("Hi @");
+    assert_eq!(offered(&ann), ["bea", "ben", "everyone"], "not herself");
+    ann.writes("Hi @be");
+    assert_eq!(offered(&ann), ["bea", "ben"]);
+    assert!(ann.sees("@ben"));
+    ann.does(Message::NextName(true));
+    ann.does(Message::Name(ann.home().suggest.at));
+    assert_eq!(written(&ann.home().drafts[&ann.home().now.unwrap()].text), "Hi @ben");
+    assert!(offered(&ann).is_empty());
+    ann.does(Message::NextName(true));
+    // Ben is somewhere else, and only wants to hear of what is for him
+    for p in [&mut ben, &mut bea] {
+        p.app.prefs.hear = Hear::Personal;
+        p.does(Message::Options);
+        assert!(p.sees("Mentions and direct messages"));
+    }
+    ann.does(Message::Send);
+    let unread = |a: &App| a.home.as_ref().unwrap().channels.iter().map(|c| c.unread).sum::<u32>();
+    for p in [&mut ben, &mut bea] {
+        p.until("it is there", |a| unread(a) == 1);
+    }
+    assert_eq!((ben.app.cues.as_slice(), bea.app.cues.as_slice()), ([Cue::Mention].as_slice(), [].as_slice()));
+    assert!(ben.sees("@1") && !bea.sees("@1"));
+    ben.does(Message::BackToChat);
+    assert!(ben.home().called.is_empty() && unread(&ben.app) == 0);
+    // Everyone, but only from an admin
+    ben.writes("@every");
+    assert!(offered(&ben).is_empty());
+    ann.says("@everyone Dinner?");
+    bea.until("it is there", |a| unread(a) == 2);
+    assert_eq!(bea.app.cues, [Cue::Mention]);
+    // Closed until something else is typed
+    ann.writes("@b");
+    ann.does(Message::NoNames);
+    assert!(offered(&ann).is_empty());
+    ann.writes("@be");
+    assert_eq!(offered(&ann).len(), 2);
+    // In a direct message there is only the other person
+    let id = ann.home().users.iter().find(|u| u.username == "ben").unwrap().id;
+    ann.does(Message::Direct(id));
+    ann.until("it is open", |a| a.home.as_ref().is_some_and(|h| h.channel(h.now.unwrap()).unwrap().dm));
+    ann.writes("@");
+    assert_eq!(offered(&ann), ["ben"]);
+}
+
+/// Pretends that a call goes on, without a call server.
+fn is_in_the_call(p: &mut Person) {
+    // What the server says about the missing call server is not for this one
+    p.app.calls += 1;
+    p.does(Message::Voice(p.app.calls, Event::Joined));
+}
+
+#[test]
+fn a_call_rings_for_the_other_person() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    ann.until("Ben is there", |a| a.home.as_ref().unwrap().users.len() == 2);
+    let id = ann.home().users.iter().find(|u| u.username == "ben").unwrap().id;
+    ann.does(Message::Direct(id));
+    ann.until("it is open", |a| a.home.as_ref().is_some_and(|h| h.channel(h.now.unwrap()).unwrap().dm));
+    let dm = ann.home().now.unwrap();
+    let calls = |ann: &mut Person, ben: &mut Person| {
+        ann.does(Message::Call(dm));
+        is_in_the_call(ann);
+        ann.until("it rings", |a| a.call.as_ref().is_some_and(|c| matches!(c.ringing, Some((_, Some(_))))));
+        ben.until("Ben hears it", |a| a.ring.is_some());
+    };
+    ann.click("Call");
+    ann.does(Message::Leave);
+    calls(&mut ann, &mut ben);
+    assert!(ann.sees("Ringing") && ben.sees("ANN IS CALLING"));
+    assert_eq!((ann.app.cues.last(), ben.app.cues.last()), (Some(&Cue::Ring), Some(&Cue::Ring)));
+
+    // Ann gives up
+    ann.does(Message::Leave);
+    ben.until("it stops", |a| a.ring.is_none());
+    assert!(!ann.app.rings());
+
+    // Ben does not want to, and Ann hears nobody
+    calls(&mut ann, &mut ben);
+    ben.does(Message::Answer(false));
+    assert!(!ben.app.rings() && ben.app.call.is_none());
+    ann.app.call.as_mut().unwrap().ringing = Some((id, Some(Instant::now())));
+    ann.does(Message::Ringing);
+    assert!(ann.sees("No answer") && ann.sees("Ring again") && !ann.app.rings());
+
+    // She tries again without leaving, and he answers
+    ann.does(Message::Call(dm));
+    ben.until("Ben hears it", |a| a.ring.is_some());
+    ben.until("he has the channel", |a| a.home.as_ref().unwrap().channel(dm).is_some());
+    ben.does(Message::Answer(true));
+    assert_eq!((ben.app.call.as_ref().unwrap().channel, ben.app.view, ben.app.rings()), (dm, View::Call, false));
+    is_in_the_call(&mut ben);
+    let who = |name: &str, me| voice::Person { id: name.into(), name: name.into(), me, talking: false, muted: false };
+    ann.does(Message::Voice(ann.app.calls, Event::People(vec![who("ben", false), who("ann", true)])));
+    assert!(!ann.app.rings() && !ann.sees("Ring again"));
+}
+
+#[test]
+fn what_someone_set_is_used_and_kept() {
+    let (rt, at) = server(None);
+    let folder = Folder::new("settings");
+    let file = Some(folder.0.join("app.json"));
+    let mut ann = in_call(&rt, &at);
+    ann.app.prefs.file = file.clone();
+    ann.does(Message::Set(Set::Person("7".into(), 0.5)));
+    assert!(ann.app.prefs.people.values().eq([&0.5]));
+    ann.does(Message::Options);
+    for name in ["None", "Off"] {
+        ann.click(name);
+    }
+    ann.does(Message::Set(Set::Sounds(0.25)));
+    ann.does(Message::Set(Set::Done { try_it: true }));
+    assert_eq!(ann.app.cues.last(), Some(&Cue::Message));
+    let kept = Prefs::load(file);
+    assert_eq!(kept, ann.app.prefs);
+    assert_eq!((kept.hear, kept.noise_filter, kept.sounds, kept.people.len()), (Hear::Nothing, false, 0.25, 1));
+    // As it was made needs no note
+    ann.does(Message::Set(Set::Person("7".into(), 1.)));
+    assert!(ann.app.prefs.people.is_empty());
+}
+
+#[test]
+#[ignore = "makes pictures to look at"]
+fn pictures_of_names_settings_and_ringing() {
+    let to = PathBuf::from(std::env::var("CHAT_LOOK").expect("CHAT_LOOK is a folder"));
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let _bea = Person::joins(&rt, &at, "bea");
+    ann.until("everyone is there", |a| a.home.as_ref().unwrap().users.len() == 3);
+    ben.until("everyone is there", |a| a.home.as_ref().unwrap().users.len() == 3);
+    ben.says("Hey @ann, are you coming on Friday?");
+    ann.until("it is there", |a| texts(a).len() == 1);
+    ann.says("Yes! @ben can you bring @bea too");
+    ann.says("@everyone Dinner is at eight");
+    ben.until("they are there", |a| texts(a).len() == 3);
+    ann.until("they are there", |a| texts(a).len() == 3);
+    ann.writes("Thanks @");
+    look(&to, "names-ann", &ann.app, 800.);
+    look(&to, "names-ben", &ben.app, 800.);
+    ann.app.devices = [vec![("a".into(), "Microphone (USB Audio)".into())], vec![("b".into(), "Headphones".into()), ("c".into(), "Monitor".into())]];
+    ann.app.prefs.speakers = Some("b".into());
+    ann.does(Message::Options);
+    look(&to, "settings", &ann.app, 1000.);
+    ann.app.ring = Some(Ring { channel: 1, from: 2, name: "Ben".into(), until: Instant::now() });
+    ann.does(Message::BackToChat);
+    look(&to, "ring", &ann.app, 800.);
 }

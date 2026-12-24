@@ -63,6 +63,8 @@ pub type Answer<T> = Result<T, Fail>;
 #[serde(rename_all = "camelCase")]
 pub struct User {
     pub id: i64,
+    #[serde(default)]
+    pub username: String,
     pub display_name: String,
     #[serde(default)]
     pub avatar_at: Option<i64>,
@@ -252,10 +254,12 @@ pub enum Live {
     Purge {},
     Presence { user_id: i64, online: bool },
     Profile { user_id: i64, avatar_at: Option<i64> },
-    UserUpdate { user_id: i64, display_name: Option<String>, disabled: Option<bool>, role: Option<String> },
+    UserUpdate { user_id: i64, username: Option<String>, display_name: Option<String>, disabled: Option<bool>, role: Option<String> },
     Emoji { emoji: Emoji },
     EmojiDelete { id: i64 },
     Voice(Voice),
+    /// Someone is in a call and wants us there.
+    VoiceRing { channel_id: i64, from_id: i64, from_name: String },
     VoiceAdmin { action: String, user_id: i64 },
     Channel {},
     ChannelUpdate {},
@@ -455,6 +459,10 @@ impl Session {
         self.base.strip_prefix("http://")?.strip_suffix(old)?.strip_suffix(':').map(|host| format!("{host}:{new}"))
     }
 
+    /// Lets a call ring for someone. We have to be in it.
+    pub async fn ring(self, channel: i64, user: i64) -> Answer<()> {
+        ask::<Value>(self.request(Method::POST, "voice/ring").json(&json!({ "channelId": channel, "userId": user }))).await.map(drop)
+    }
     pub async fn sign_out(self) {
         let _ = ask::<Value>(self.request(Method::POST, "auth/logout")).await;
     }

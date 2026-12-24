@@ -14,7 +14,9 @@ mod glyphs;
 mod denoise;
 mod desk;
 mod keep;
+mod mention;
 mod net;
+mod options;
 mod prefs;
 mod sound;
 mod video;
@@ -27,7 +29,8 @@ use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container
 use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, event, keyboard, task, window};
 use net::{Answer, Attached, Channel, Emoji, Fail, Gif, Gifs, Group, Line, Live, Msg, Page, Pass, Post, Session, Step, User};
 use keep::{Keep, Key};
-use prefs::Prefs;
+use options::Set;
+use prefs::{Hear, Prefs};
 use sound::Cue;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -42,6 +45,8 @@ enum View {
     Call,
     /// The dashboard, for admins.
     Desk,
+    /// What is chosen for this computer.
+    Options,
 }
 
 struct App {
@@ -60,6 +65,10 @@ struct App {
     audio: Audio,
     prefs: Prefs,
     keep: Keep,
+    /// The microphones and speakers to choose from.
+    devices: [Vec<(String, String)>; 2],
+    /// Someone is calling us.
+    ring: Option<Ring>,
     feed: Arc<Feed>,
     started: Instant,
     /// The window is the one in use. Pictures only move then.
@@ -70,6 +79,16 @@ struct App {
     #[cfg(test)]
     cues: Vec<Cue>,
 }
+
+/// A call that rings here.
+struct Ring {
+    channel: i64,
+    from: i64,
+    name: String,
+    until: Instant,
+}
+/// How long a call rings.
+const RINGS: Duration = Duration::from_secs(30);
 
 /// The sign-in screen.
 #[derive(Default)]
@@ -94,6 +113,8 @@ struct Home {
     users: Vec<User>,
     channels: Vec<Channel>,
     groups: Vec<Group>,
+    /// Channels with an unread message that calls on us by name.
+    called: HashSet<i64>,
     /// Which voice channel each person is in.
     voice: HashMap<i64, i64>,
     logs: HashMap<i64, Log>,
@@ -104,6 +125,7 @@ struct Home {
     blank: text_editor::Content,
     /// The message being changed. Drafts wait until that is over.
     editing: Option<Editing>,
+    suggest: Suggest,
     /// What is open under a message.
     asking: Option<(i64, Asking)>,
     /// Files on their way, by a number that is never used twice.
@@ -119,6 +141,15 @@ struct Home {
     own: Option<Own>,
     search: Search,
     desk: desk::Desk,
+}
+
+/// The names offered after an @.
+#[derive(Default)]
+struct Suggest {
+    /// Which one is marked.
+    at: usize,
+    /// They were not wanted for this word.
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -227,6 +258,10 @@ struct Call {
     people: Vec<Person>,
     showing: Option<Person>,
     sharing: bool,
+    /// Who it rings for, and until when. `None` until the server knows that we are in it.
+    ringing: Option<(i64, Option<Instant>)>,
+    /// It rang and nobody came.
+    unanswered: bool,
     /// What could be shared, while choosing.
     picking: Option<Vec<(String, Pick)>>,
 }
@@ -312,6 +347,12 @@ enum Message {
     Directed(Answer<Channel>),
     // Calls
     Join(i64),
+    /// Joins the call in a direct message and lets it ring for the other person.
+    Call(i64),
+    Rung(Answer<()>),
+    /// It is time to ring again, or to stop.
+    Ringing,
+    Answer(bool),
     Passed(u32, Answer<Pass>),
     Voice(u32, Event),
     Leave,
@@ -323,6 +364,13 @@ enum Message {
     Pick(Option<Pick>),
     // The window
     BackToChat,
+    Options,
+    Set(Set),
+    /// Puts a name from the suggestions into the message.
+    Name(usize),
+    /// Marks the next or the one before.
+    NextName(bool),
+    NoNames,
     Dark,
     People,
     Desk(desk::Act),
@@ -361,6 +409,7 @@ impl App {
     /// Picks up where we were the last time, unless we were started for something else.
     fn remember(&mut self, prefs: Prefs, keep: Keep) -> Task<Message> {
         (self.prefs, self.keep) = (prefs, keep);
+        sound::choose(self.prefs.mic.clone(), self.prefs.speakers.clone());
         let g = &mut self.gate;
         if g.busy || !g.user.is_empty() {
             return Task::none();
@@ -403,6 +452,8 @@ impl App {
             audio: if silent || shot.is_some() { Audio::Silent } else { Audio::Devices },
             prefs: Prefs::default(),
             keep: Keep::Nowhere,
+            devices: Default::default(),
+            ring: None,
             feed: Arc::default(),
             started: Instant::now(),
             focused: true,
@@ -426,7 +477,7 @@ impl App {
         #[cfg(test)]
         self.cues.push(c);
         if self.audio == Audio::Devices {
-            c.play();
+            c.play(self.prefs.sounds);
         }
     }
 
@@ -460,6 +511,11 @@ impl App {
             self.calls += 1;
             self.muted = false;
             self.report();
+            // Not only once the server says so: calling again must wait until it knows of the new call
+            if let Some(h) = &mut self.home {
+                h.voice.remove(&h.s.me);
+            }
+            self.hush();
         }
         if self.view == View::Call {
             self.view = View::Chat;
@@ -479,6 +535,8 @@ impl App {
         if let Some(h) = &self.home {
             self.keep.forget(h.s.key());
         }
+        self.ring = None;
+        self.hush();
         self.visit += 1;
         self.home = None;
         self.note = None;
@@ -536,6 +594,8 @@ impl App {
                     users: vec![],
                     channels: vec![],
                     groups: vec![],
+                    called: HashSet::new(),
+                    suggest: Suggest::default(),
                     voice: HashMap::new(),
                     logs: HashMap::new(),
                     now: None,
@@ -588,6 +648,12 @@ impl App {
                 }
                 return iced::exit();
             }
+            Message::Options => {
+                self.view = if self.view == View::Options { View::Chat } else { View::Options };
+                return if self.view == View::Options { self.find_devices() } else { self.seen() };
+            }
+            Message::Set(s) => self.set(s),
+            m @ (Message::Call(_) | Message::Rung(_) | Message::Ringing | Message::Answer(_)) => return self.ring(m),
             m @ (Message::Join(_) | Message::Passed(..) | Message::Voice(..) | Message::Leave | Message::Mute | Message::Noise | Message::Share | Message::Sources(_) | Message::Pick(_)) => return self.in_call(m),
             m => return self.at_home(m),
         }
@@ -837,7 +903,24 @@ impl App {
                     Some(e) if e.channel == id => &mut e.text,
                     _ => &mut h.drafts.entry(id).or_default().text,
                 };
+                if action.is_edit() {
+                    h.suggest = Suggest::default();
+                }
                 text.perform(action);
+            }
+            Message::NoNames => h.suggest.closed = true,
+            Message::NextName(down) => {
+                let n = h.suggested().map_or(0, |s| s.1.len()).max(1);
+                h.suggest.at = (h.suggest.at.min(n - 1) + if down { 1 } else { n - 1 }) % n;
+            }
+            Message::Name(i) => {
+                let Some((typed, all)) = h.suggested() else { return Task::none() };
+                let Some((name, _)) = all.get(i) else { return Task::none() };
+                let (typed, name) = (typed.chars().count(), format!("{name} "));
+                for _ in 0..typed {
+                    let _ = self.update(Message::Write(text_editor::Action::Select(text_editor::Motion::Left)));
+                }
+                return self.update(Message::Insert(name));
             }
             Message::Send => {
                 let Some(id) = h.now else { return Task::none() };
@@ -994,7 +1077,8 @@ impl App {
                     (log.fresh, log.loading) = (false, false);
                 }
                 let s = h.s.clone();
-                let all = Task::batch([self.ask(s.clone().users(), Message::Users), self.ask(s.clone().emojis(), Message::Emojis), self.ask(s.channels(), Message::Channels)]);
+                let ring = self.ring_on();
+                let all = Task::batch([ring, self.ask(s.clone().users(), Message::Users), self.ask(s.clone().emojis(), Message::Emojis), self.ask(s.channels(), Message::Channels)]);
                 // Not in a call says nothing: another window of ours may be in one
                 if self.call.is_some() {
                     self.report();
@@ -1005,16 +1089,31 @@ impl App {
             Live::SignedOut => self.sign_out(Some("You were signed out. Please sign in again.".into())),
             Live::Message { message } => {
                 let (id, mine) = (message.channel_id, message.author.id == h.s.me);
+                let alone = h.channel(id).is_some_and(|c| c.dm);
+                let called = !mine && h.calls_me(&message);
                 h.put(message);
                 if !mine && let Some(c) = h.channels.iter_mut().find(|c| c.id == id) {
                     c.unread += 1;
                 }
                 // Not for what is being read right now
                 let reading = self.focused && self.view == View::Chat && h.now == Some(id);
-                if !mine && !reading {
-                    self.cue(Cue::Message);
+                if called {
+                    h.called.insert(id);
                 }
-                return Task::batch([self.seen(), self.pictures()]);
+                let mut blink = Task::none();
+                if !mine && !reading {
+                    let personal = alone || called;
+                    match self.prefs.hear {
+                        Hear::Nothing => {}
+                        _ if personal => self.cue(Cue::Mention),
+                        Hear::All => self.cue(Cue::Message),
+                        Hear::Personal => {}
+                    }
+                    if personal {
+                        blink = self.blink();
+                    }
+                }
+                return Task::batch([self.seen(), self.pictures(), blink]);
             }
             Live::MessageEdit { channel_id, id, content, edited_at } => {
                 if let Some(m) = h.msg(channel_id, id) {
@@ -1068,8 +1167,9 @@ impl App {
                 }
                 return self.pictures();
             }
-            Live::UserUpdate { user_id, display_name, disabled, role } => {
+            Live::UserUpdate { user_id, username, display_name, disabled, role } => {
                 if let Some(u) = h.users.iter_mut().find(|u| u.id == user_id) {
+                    u.username = username.unwrap_or(std::mem::take(&mut u.username));
                     u.display_name = display_name.unwrap_or(std::mem::take(&mut u.display_name));
                     u.disabled = disabled.unwrap_or(u.disabled);
                     u.role = role.unwrap_or(std::mem::take(&mut u.role));
@@ -1080,10 +1180,14 @@ impl App {
                 return self.pictures();
             }
             Live::EmojiDelete { id } => h.emojis.retain(|e| e.id != id),
-            Live::Voice(v) => match v.channel_id {
-                Some(c) => drop(h.voice.insert(v.user_id, c)),
-                None => drop(h.voice.remove(&v.user_id)),
-            },
+            Live::Voice(v) => {
+                match v.channel_id {
+                    Some(c) => drop(h.voice.insert(v.user_id, c)),
+                    None => drop(h.voice.remove(&v.user_id)),
+                }
+                return self.ring_on();
+            }
+            Live::VoiceRing { channel_id, from_id, from_name } => return self.rung(channel_id, from_id, from_name),
             Live::VoiceAdmin { action, user_id } if user_id == h.s.me && self.call.is_some() => {
                 if action == "kick" {
                     self.hang_up();
@@ -1129,6 +1233,7 @@ impl App {
             Some(c) if c.unread > 0 => c.unread = 0,
             _ => return Task::none(),
         }
+        h.called.remove(&id);
         let s = h.s.clone();
         self.ask(s.read(id, last), Message::Done)
     }
@@ -1190,7 +1295,7 @@ impl App {
                     self.calls += 1;
                     self.note = None;
                     let n = self.calls;
-                    self.call = Some(Call { channel: id, line: None, status: "Connecting", people: vec![], showing: None, sharing: false, picking: None });
+                    self.call = Some(Call { channel: id, line: None, status: "Connecting", people: vec![], showing: None, sharing: false, ringing: None, unanswered: false, picking: None });
                     return self.ask(s.pass(id), move |a| Message::Passed(n, a));
                 }
             }
@@ -1198,6 +1303,12 @@ impl App {
                 (Ok(pass), Some(call)) => {
                     let (line, events) = voice::join(pass.url, pass.token, self.audio, self.feed.clone());
                     line.send(Command::Filter(self.prefs.noise_filter));
+                    if let Some(h) = &self.home {
+                        let ours = h.loud_key("");
+                        for (id, loud) in self.prefs.people.iter().filter_map(|(k, v)| Some((k.strip_prefix(&ours)?, v))) {
+                            line.send(Command::Loud(id.into(), *loud));
+                        }
+                    }
                     if self.muted {
                         line.send(Command::Mute(true));
                     }
@@ -1230,6 +1341,10 @@ impl App {
                         let known = !call.people.is_empty() && call.status.is_empty();
                         let (came, went) = (known && new(&p, &call.people), known && new(&call.people, &p));
                         call.people = p;
+                        if call.people.iter().any(|p| !p.me) {
+                            (call.ringing, call.unanswered) = (None, false);
+                            self.hush();
+                        }
                         if came {
                             self.cue(Cue::SomeoneJoins);
                         } else if went {
@@ -1298,6 +1413,102 @@ impl App {
         }
     }
 
+    /// Lets the taskbar show that someone wants us, unless the window is the one in use.
+    fn blink(&self) -> Task<Message> {
+        if self.focused {
+            return Task::none();
+        }
+        window::latest().and_then(|id| window::request_user_attention(id, Some(window::UserAttention::Informational)))
+    }
+
+    /// Whether something rings here: a call for us, or ours for someone else.
+    fn rings(&self) -> bool {
+        self.ring.is_some() || self.call.as_ref().is_some_and(|c| matches!(c.ringing, Some((_, Some(_)))))
+    }
+    /// Stops the sound of it once nothing rings.
+    fn hush(&self) {
+        if !self.rings() && self.audio == Audio::Devices {
+            sound::hush();
+        }
+    }
+
+    /// Someone wants us in a call.
+    fn rung(&mut self, channel: i64, from: i64, name: String) -> Task<Message> {
+        let Some(h) = &self.home else { return Task::none() };
+        // We may be in it already, here or in another window
+        if self.ring.is_some() || h.voice.get(&h.s.me) == Some(&channel) {
+            return Task::none();
+        }
+        let s = h.s.clone();
+        let known = h.channel(channel).is_some();
+        self.ring = Some(Ring { channel, from, name, until: Instant::now() + RINGS });
+        self.cue(Cue::Ring);
+        let find = if known { Task::none() } else { self.ask(s.channels(), Message::Channels) };
+        Task::batch([find, self.blink()])
+    }
+
+    /// Rings when the server knows that we are in the call, and stops when there is nobody to answer or to be answered.
+    fn ring_on(&mut self) -> Task<Message> {
+        let Some(h) = &self.home else { return Task::none() };
+        let gone = self.ring.as_ref().is_some_and(|r| h.voice.get(&r.from) != Some(&r.channel) || h.voice.get(&h.s.me) == Some(&r.channel));
+        let mut task = Task::none();
+        let me = h.voice.get(&h.s.me).copied();
+        if let Some(call) = self.call.as_mut().filter(|c| me == Some(c.channel))
+            && let Some((who, until @ None)) = &mut call.ringing
+        {
+            *until = Some(Instant::now() + RINGS);
+            let (s, channel, who) = (h.s.clone(), call.channel, *who);
+            self.cue(Cue::Ring);
+            task = self.ask(s.ring(channel, who), Message::Rung);
+        }
+        if gone {
+            self.ring = None;
+            self.hush();
+        }
+        task
+    }
+
+    fn ring(&mut self, m: Message) -> Task<Message> {
+        match m {
+            Message::Call(channel) => {
+                let Some(h) = &self.home else { return Task::none() };
+                let who = h.channel(channel).and_then(|c| c.peer_id);
+                let there = who.is_some_and(|who| h.voice.get(&who) == Some(&channel));
+                let join = self.update(Message::Join(channel));
+                if let (Some(call), Some(who), false) = (&mut self.call, who, there) {
+                    (call.ringing, call.unanswered) = (Some((who, None)), false);
+                }
+                return Task::batch([join, self.ring_on()]);
+            }
+            Message::Rung(Err(f)) => {
+                if let Some(call) = &mut self.call {
+                    call.ringing = None;
+                }
+                self.hush();
+                self.fail(f);
+            }
+            Message::Ringing => {
+                let now = Instant::now();
+                self.ring.take_if(|r| r.until <= now);
+                if let Some(call) = &mut self.call
+                    && call.ringing.take_if(|r| r.1.is_some_and(|until| until <= now)).is_some()
+                {
+                    call.unanswered = true;
+                }
+                if self.rings() { self.cue(Cue::Ring) } else { self.hush() }
+            }
+            Message::Answer(yes) => {
+                let ring = self.ring.take();
+                self.hush();
+                if let Some(r) = ring.filter(|_| yes) {
+                    return self.update(Message::Join(r.channel));
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn tell(&self, c: Command) {
         if let Some(line) = self.call.as_ref().and_then(|c| c.line.as_ref()) {
             line.send(c);
@@ -1323,7 +1534,9 @@ impl App {
             (_, true) => iced::time::every(Duration::from_millis(50)).map(|_| Message::Frame),
             _ => Subscription::none(),
         };
-        Subscription::batch([keys, dropped, redraw])
+        // A little longer than the sound of it
+        let rings = if self.rings() { iced::time::every(Duration::from_millis(2400)).map(|_| Message::Ringing) } else { Subscription::none() };
+        Subscription::batch([keys, dropped, redraw, rings])
     }
 
     // What it looks like
@@ -1346,6 +1559,7 @@ impl App {
             space::horizontal(),
             h.admin().then(|| bar("Dashboard", if self.view == View::Desk { ORANGE } else { BONE }, if self.view == View::Desk { Message::BackToChat } else { Message::Desk(desk::Act::Go(desk::Tab::Overview)) })),
             bar("People", if self.people { ORANGE } else { BONE }, Message::People),
+            bar("Settings", if self.view == View::Options { ORANGE } else { BONE }, Message::Options),
             bar(if self.dark { "Light" } else { "Dark" }, BONE, Message::Dark),
             bar("Sign out", BONE, Message::SignOut),
         ]
@@ -1353,12 +1567,18 @@ impl App {
         let main = match &self.call {
             Some(c) if self.view == View::Call => self.call(h, c),
             _ if self.view == View::Desk && h.admin() => self.desk_view(h),
+            _ if self.view == View::Options => self.options(),
             _ => self.chat(h),
         };
         let mut page = column![top];
         if !h.connected {
             let line = if h.users.is_empty() { "Connecting" } else { "No connection to the server. Trying again." };
             page = page.push(fill(STONE, text(line).font(bold()).color(BLACK)).padding([10, 20]).height(iced::Shrink));
+        }
+        if let Some(r) = &self.ring {
+            let name = container(wide(format!("{} IS CALLING", r.name.to_uppercase()), 20., Color::WHITE).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+            let line = row![name, cut_button("Answer", 120., ORANGE, Message::Answer(true)), cut_button("Not now", 120., BONE, Message::Answer(false))];
+            page = page.push(fill(VIOLET, line.spacing(10).align_y(Center).padding([12, 20])).height(iced::Shrink));
         }
         if let Some(n) = &self.note {
             let line = row![text(n).font(bold()).color(BLACK), space::horizontal(), plain(mono("Close", 14., BLACK)).on_press(Message::CloseNote)];
@@ -1374,7 +1594,7 @@ impl App {
             let name = wide(h.name(c).to_uppercase(), 19., color).wrapping(text::Wrapping::None);
             let mut line = row![container(name).width(Fill).clip(true)].spacing(8).align_y(Center);
             if c.unread > 0 {
-                line = line.push(under(Art::Unread, container(mono(c.unread.to_string(), 14., BLACK)).padding([3, 9])));
+                line = line.push(under(Art::Unread, container(mono(if h.called.contains(&c.id) { format!("@{}", c.unread) } else { c.unread.to_string() }, 14., BLACK)).padding([3, 9])));
             }
             let b = plain(line).width(Fill).padding(if here { [15, 20] } else { [10, 20] }).on_press(Message::Open(c.id));
             if here { under(Art::Tab, b) } else { b.into() }
@@ -1394,13 +1614,14 @@ impl App {
         }
         add("Direct messages", &|c| c.dm);
 
-        let rooms: Vec<_> = h.channels.iter().filter(|c| c.kind == "voice").collect();
+        // A call in a direct message is shown here while we are in it
+        let rooms: Vec<_> = h.channels.iter().filter(|c| c.kind == "voice" || (c.dm && self.call.as_ref().is_some_and(|call| call.channel == c.id))).collect();
         let there = |c: &Channel| h.users.iter().filter(|u| h.voice.get(&u.id) == Some(&c.id)).collect::<Vec<_>>();
         let ours = |c: &Channel| self.call.as_ref().is_some_and(|call| call.channel == c.id);
         let rooms: Option<Element<'a, Message>> = match rooms.as_slice() {
             [] => None,
             [c] => {
-                let mut room = column![wide(c.name.to_uppercase(), 23., Color::WHITE).wrapping(text::Wrapping::None)].spacing(12);
+                let mut room = column![wide(h.name(c).to_uppercase(), 23., Color::WHITE).wrapping(text::Wrapping::None)].spacing(12);
                 let there = there(c);
                 if !there.is_empty() {
                     room = room.push(Row::with_children(there.into_iter().take(5).map(|u| h.face(u, 34.))).spacing(6));
@@ -1412,7 +1633,7 @@ impl App {
             many => {
                 let lines = many.iter().map(|c| {
                     let (there, ours) = (there(c), ours(c));
-                    let name = container(wide(c.name.to_uppercase(), 17., Color::WHITE).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+                    let name = container(wide(h.name(c).to_uppercase(), 17., Color::WHITE).wrapping(text::Wrapping::None)).width(Fill).clip(true);
                     let more = (there.len() > 3).then(|| mono(format!("+{}", there.len() - 3), 14., Color::WHITE));
                     let faces = Row::with_children(there.iter().take(3).map(|u| h.face(u, 24.))).push(more).spacing(4).align_y(Center);
                     let b = plain(row![name, faces].spacing(8).align_y(Center).height(24)).width(Fill).padding([10, 20]).on_press(Message::Join(c.id));
@@ -1498,7 +1719,13 @@ impl App {
         let name = h.name(c);
         let write = self.write(h, c);
         let topic = container(text(&c.topic).size(15).color(self.faint()).shaping(Shaping::Advanced).wrapping(text::Wrapping::None)).width(Fill).clip(true);
-        let head = row![wide(name.to_uppercase(), 20., self.ink()).wrapping(text::Wrapping::None), topic].spacing(16).align_y(Center).height(50).padding([0, 28]);
+        let call = c.dm.then(|| {
+            let ours = self.call.as_ref().is_some_and(|call| call.channel == c.id);
+            let there = h.voice.values().any(|v| *v == c.id);
+            let (label, m) = if ours { ("Return to call", Message::Join(c.id)) } else if there { ("Join call", Message::Join(c.id)) } else { ("Call", Message::Call(c.id)) };
+            plain(mono(label, 14., self.ink())).padding([8, 0]).on_press(m)
+        });
+        let head = row![wide(name.to_uppercase(), 20., self.ink()).wrapping(text::Wrapping::None), topic, call].spacing(16).align_y(Center).height(50).padding([0, 28]);
         column![fill(self.paper(), column![head, rule(Fill, iced::Length::Fixed(2.)), middle]), write].into()
     }
 
@@ -1510,6 +1737,26 @@ impl App {
         };
         let words = |s: String| Element::from(text(s).size(15).color(STONE).shaping(Shaping::Advanced).wrapping(text::Wrapping::None));
         let mut all = column![h.panel.as_ref().map(|p| self.panel(h, p))];
+        let names = h.suggested();
+        if let Some((_, names)) = &names {
+            let marked = h.suggest.at.min(names.len() - 1);
+            let lines = names.iter().enumerate().map(|(i, (name, who))| {
+                let shown = who.map_or("Everyone here", |u| &u.display_name);
+                let line = row![
+                    who.map(|u| h.face(u, 26.)),
+                    text(shown.to_owned()).font(bold()).size(16).color(BONE).shaping(Shaping::Advanced),
+                    mono(format!("@{name}"), 14., if i == marked { BONE } else { STONE }),
+                ];
+                let b = plain(line.spacing(12).align_y(Center).height(26)).width(Fill).padding([5, 28]).on_press(Message::Name(i));
+                container(b).style(move |_| container::background(if i == marked { VIOLET } else { Color::TRANSPARENT })).into()
+            });
+            all = all.push(container(Column::with_children(lines)).padding([8, 0]));
+        }
+        // Someone who typed the whole name wants to send
+        let choosing = names.as_ref().map(|(typed, all)| {
+            let i = h.suggest.at.min(all.len() - 1);
+            (i, all[i].0.eq_ignore_ascii_case(typed))
+        });
         for (key, m) in &h.moves {
             let part = if m.size > 0 { (m.done as f32 / m.size as f32).min(1.) } else { 0. };
             all = all.push(strip(words(if m.size > 0 { format!("{}  {:.0}%", m.label, part * 100.) } else { m.label.clone() }), "Stop", Message::Stop(*key)));
@@ -1543,6 +1790,19 @@ impl App {
                 use text_editor::{Binding, Status};
                 if !matches!(k.status, Status::Focused { .. }) {
                     return None;
+                }
+                if let Some((i, whole)) = choosing {
+                    let m = match k.key.as_ref() {
+                        Key::Named(Named::Enter) if !k.modifiers.shift() && !whole => Some(Message::Name(i)),
+                        Key::Named(Named::Tab) if !k.modifiers.shift() => Some(Message::Name(i)),
+                        Key::Named(Named::ArrowUp) => Some(Message::NextName(false)),
+                        Key::Named(Named::ArrowDown) => Some(Message::NextName(true)),
+                        Key::Named(Named::Escape) => Some(Message::NoNames),
+                        _ => None,
+                    };
+                    if let Some(m) = m {
+                        return Some(Binding::Custom(m));
+                    }
                 }
                 match k.key.as_ref() {
                     Key::Named(Named::Enter) if !k.modifiers.shift() => Some(Binding::Custom(Message::Send)),
@@ -1638,10 +1898,10 @@ impl App {
         }
     }
 
-    /// What someone wrote, with the emoji people made as pictures.
-    fn words<'a>(&'a self, h: &'a Home, all: &'a str) -> Element<'a, Message> {
-        let lines = pieces(all, &h.emojis);
-        let found = lines.iter().flatten().flatten().filter(|p| matches!(p, Piece::Emoji(_))).count();
+    /// What someone wrote, with the emoji people made as pictures, and people's names marked.
+    fn words<'a>(&'a self, h: &'a Home, all: &'a str, from_admin: bool) -> Element<'a, Message> {
+        let lines = pieces(all, &h.emojis, &h.users, from_admin);
+        let found = lines.iter().flatten().flatten().filter(|p| !matches!(p, Piece::Text(_))).count();
         let write = |s: &'a str| text(s).size(17).color(self.ink()).shaping(Shaping::Advanced);
         if found == 0 {
             return write(all).into();
@@ -1652,6 +1912,15 @@ impl App {
         let show = |p: &Piece<'a>| match *p {
             Piece::Text(s) => write(s).into(),
             Piece::Emoji(e) => hint(self.emoji(h, e, size), format!(":{}:", e.name)),
+            Piece::Name(u) => {
+                let (name, bg, fg) = match u {
+                    Some(u) if u.id != h.s.me => (&*u.display_name, VIOLET, Color::WHITE),
+                    Some(u) => (&*u.display_name, ORANGE, BLACK),
+                    None => (mention::EVERYONE, ORANGE, BLACK),
+                };
+                let name = text(format!("@{name}")).size(17).font(bold()).color(fg).shaping(Shaping::Advanced);
+                container(name).padding([0, 5]).style(move |_| container::background(bg)).into()
+            }
         };
         let lines = lines.iter().map(|words| {
             let words = words.iter().map(|word| match word.as_slice() {
@@ -1695,7 +1964,14 @@ impl App {
             body = body.push(row![mark, text(quote).color(self.faint()).shaping(Shaping::Advanced)].spacing(10).align_y(Center));
         }
         if !m.content.is_empty() {
-            body = body.push(self.words(h, &m.content));
+            let words = self.words(h, &m.content, h.from_admin(m));
+            let for_us = m.author.id != h.s.me && h.calls_me(m);
+            body = body.push(if for_us {
+                let bar = container(space()).width(4).height(Fill).style(|_| container::background(ORANGE));
+                row![bar, container(words).padding([2, 0])].spacing(10).height(iced::Shrink).into()
+            } else {
+                words
+            });
         }
         if let Some(path) = shown_picture(m) {
             let most = if m.sticker.is_some() { (160., 160.) } else { (420., 320.) };
@@ -1761,7 +2037,16 @@ impl App {
         let tile = |p: &Person| -> Element<'a, Message> {
             let name = if p.me { "YOU".into() } else { p.name.to_uppercase() };
             let label = if p.talking { format!("{name}, TALKING") } else if p.muted { format!("{name}, MUTED") } else { name };
-            labelled(canvas(Art::Tile { name: p.name.clone(), talking: p.talking }).width(Fill).height(Fill).into(), label, p.talking)
+            let tile = labelled(canvas(Art::Tile { name: p.name.clone(), talking: p.talking }).width(Fill).height(Fill).into(), label, p.talking);
+            if p.me {
+                return tile;
+            }
+            // One person can be here from more than one computer
+            let id = p.id.split('-').next().unwrap_or_default().to_owned();
+            let loud = self.prefs.people.get(&h.loud_key(&id)).copied().unwrap_or(1.);
+            let slide = options::loudness(loud, 2., BONE, move |v| Message::Set(Set::Person(id.clone(), v)), Message::Set(Set::Done { try_it: false }));
+            let line = row![mono("Volume", 14., BONE), slide, mono(options::percent(loud), 14., BONE).width(44)].spacing(12).align_y(Center);
+            hover(tile, container(container(line).padding([8, 14]).style(|_| container::background(BLACK))).width(Fill))
         };
         let grid = |across: usize| {
             Column::with_children(call.people.chunks(across.max(1)).map(|r| Row::with_children(r.iter().map(tile)).spacing(12).into())).spacing(12)
@@ -1778,6 +2063,8 @@ impl App {
             grid((call.people.len() as f32).sqrt().ceil() as usize).height(Fill).into()
         };
         let count = match (call.status, call.people.len()) {
+            ("", 0 | 1) if call.ringing.is_some() => "Ringing".into(),
+            ("", 0 | 1) if call.unanswered => "No answer".into(),
             ("", 0 | 1) => "Only you are here".into(),
             ("", n) => format!("{n} people in the call"),
             (s, _) => s.to_owned(),
@@ -1788,7 +2075,9 @@ impl App {
             let (bg, fg) = if on { (BONE, BLACK) } else { (BLACK, BONE) };
             solid(s, bg, fg, m)
         };
+        let alone = call.status.is_empty() && call.people.len() < 2 && call.ringing.is_none() && h.channel(call.channel).is_some_and(|c| c.dm);
         let controls = row![
+            alone.then(|| ctl("Ring again", false, Message::Call(call.channel))),
             ctl("Mute", self.muted, Message::Mute),
             ctl(if self.prefs.noise_filter { "Noise filter on" } else { "Noise filter off" }, self.prefs.noise_filter, Message::Noise),
             ctl(if call.sharing { "Stop sharing" } else { "Share screen" }, call.sharing || call.picking.is_some(), Message::Share),
@@ -1868,6 +2157,35 @@ impl Home {
         self.emojis.retain(|old| old.id != e.id);
         let i = self.emojis.partition_point(|old| old.name < e.name);
         self.emojis.insert(i, e);
+    }
+    fn from_admin(&self, m: &Msg) -> bool {
+        self.user(m.author.id).is_some_and(|u| u.role == "admin")
+    }
+    /// Whether a message calls on us by name.
+    fn calls_me(&self, m: &Msg) -> bool {
+        self.user(self.s.me).is_some_and(|me| mention::calls(&m.content, me, self.from_admin(m)))
+    }
+    /// What is being typed after an @, and who that could be. `None` in the list is everyone.
+    fn suggested(&self) -> Option<(String, Vec<(&str, Option<&User>)>)> {
+        let c = self.channel(self.now?)?;
+        let text = match &self.editing {
+            Some(e) if e.channel == c.id => &e.text,
+            _ => &self.drafts.get(&c.id)?.text,
+        };
+        let cursor = text.cursor();
+        if self.suggest.closed || cursor.selection.is_some() {
+            return None;
+        }
+        let line = text.line(cursor.position.line)?;
+        let typed = mention::begun(&line.text, cursor.position.column)?.to_owned();
+        let there = |u: &&User| !u.disabled && u.id != self.s.me && !u.username.is_empty() && (!c.dm || c.peer_id == Some(u.id));
+        let mut all: Vec<_> = self.users.iter().filter(there).filter_map(|u| Some((mention::fits(u, &typed)?, !u.online, u))).collect();
+        all.sort_by_key(|(fit, away, _)| (*fit, *away));
+        let mut all: Vec<_> = all.into_iter().take(6).map(|(.., u)| (u.username.as_str(), Some(u))).collect();
+        if !c.dm && self.admin() && mention::EVERYONE.starts_with(&typed.to_lowercase()) {
+            all.push((mention::EVERYONE, None));
+        }
+        (!all.is_empty()).then_some((typed, all))
     }
     fn may_remove(&self, e: &Emoji) -> bool {
         e.created_by == self.s.me || self.admin()
@@ -2059,10 +2377,12 @@ fn emoji_name(typed: &str) -> String {
 enum Piece<'a> {
     Text(&'a str),
     Emoji(&'a Emoji),
+    /// Someone's name after an @, or everyone.
+    Name(Option<&'a User>),
 }
 
-/// Takes a text apart into lines, words, and the emoji in them.
-fn pieces<'a>(all: &'a str, emojis: &'a [Emoji]) -> Vec<Vec<Vec<Piece<'a>>>> {
+/// Takes a text apart into lines, words, and the emoji and names in them.
+fn pieces<'a>(all: &'a str, emojis: &'a [Emoji], users: &'a [User], from_admin: bool) -> Vec<Vec<Vec<Piece<'a>>>> {
     let word = |w: &'a str| {
         let (mut out, mut rest, mut from) = (vec![], w, 0);
         while let Some(i) = rest[from..].find(':').map(|i| i + from) {
@@ -2085,6 +2405,24 @@ fn pieces<'a>(all: &'a str, emojis: &'a [Emoji]) -> Vec<Vec<Vec<Piece<'a>>>> {
         }
         out
     };
+    let find = |name: &str| users.iter().find(|u| u.username.eq_ignore_ascii_case(name));
+    let known = |name: &str| find(name).is_some() || (from_admin && name.eq_ignore_ascii_case(mention::EVERYONE));
+    let named = |p: Piece<'a>| {
+        let Piece::Text(s) = p else { return vec![p] };
+        let (mut out, mut last) = (vec![], 0);
+        for (at, name) in mention::names(s, known) {
+            if at.start > last {
+                out.push(Piece::Text(&s[last..at.start]));
+            }
+            out.push(Piece::Name(find(name)));
+            last = at.end;
+        }
+        if last < s.len() || out.is_empty() {
+            out.push(Piece::Text(&s[last..]));
+        }
+        out
+    };
+    let word = |w| word(w).into_iter().flat_map(named).collect();
     all.split('\n').map(|line| line.split(' ').map(word).collect()).collect()
 }
 

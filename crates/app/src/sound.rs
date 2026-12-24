@@ -8,7 +8,7 @@ use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::native::apm::AudioProcessingModule;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -38,11 +38,23 @@ pub enum Cue {
     Mute,
     Unmute,
     Message,
+    /// Someone called us by name, or wrote to us alone.
+    Mention,
+    /// A call. It is played again and again until `hush`.
+    Ring,
+}
+
+/// Whether a call may be heard ringing.
+static RINGING: AtomicBool = AtomicBool::new(false);
+
+/// Stops the ringing at once.
+pub fn hush() {
+    RINGING.store(false, Relaxed);
 }
 
 impl Cue {
     #[cfg(test)]
-    const ALL: [Self; 8] = [Self::Startup, Self::Join, Self::Leave, Self::SomeoneJoins, Self::SomeoneLeaves, Self::Mute, Self::Unmute, Self::Message];
+    const ALL: [Self; 10] = [Self::Mention, Self::Ring, Self::Startup, Self::Join, Self::Leave, Self::SomeoneJoins, Self::SomeoneLeaves, Self::Mute, Self::Unmute, Self::Message];
 
     /// The whole file: 48 000 pairs of 16-bit samples a second after 44 bytes about that.
     fn file(self) -> &'static [u8] {
@@ -55,28 +67,38 @@ impl Cue {
             Self::Mute => include_bytes!("../sounds/mute.wav"),
             Self::Unmute => include_bytes!("../sounds/unmute.wav"),
             Self::Message => include_bytes!("../sounds/message.wav"),
+            Self::Mention => include_bytes!("../sounds/mention.wav"),
+            Self::Ring => include_bytes!("../sounds/ring.wav"),
         }
     }
-    fn sound(self) -> VecDeque<i16> {
-        self.file()[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
+    fn sound(self, loud: f32) -> Playing {
+        let sound = self.file()[44..].chunks_exact(2).map(|b| louder(i16::from_le_bytes([b[0], b[1]]), loud)).collect();
+        Playing { rings: self == Self::Ring, sound }
     }
 
-    /// Plays it, and does not wait for the end.
-    pub fn play(self) {
+    /// Plays it, and does not wait for the end. 1 is as loud as it was made.
+    pub fn play(self, loud: f32) {
+        if loud <= 0. {
+            return;
+        }
+        if self == Self::Ring {
+            RINGING.store(true, Relaxed);
+        }
+        let sound = self.sound(loud);
         // In a call it goes through the call's speakers, so that the others don't hear it from our microphone.
         // That call is over when we leave.
         let call = HERE.lock().unwrap_or_else(PoisonError::into_inner).upgrade();
         if let Some(call) = call.filter(|_| self != Self::Leave) {
-            return call.cue(self.sound());
+            return call.cue(sound);
         }
-        static ALONE: OnceLock<Sender<Cue>> = OnceLock::new();
+        static ALONE: OnceLock<Sender<Playing>> = OnceLock::new();
         let _ = ALONE
             .get_or_init(|| {
                 let (out, cues) = channel();
                 let _ = std::thread::Builder::new().name("cues".into()).spawn(move || alone(&cues));
                 out
             })
-            .send(self);
+            .send(sound);
     }
 }
 
@@ -84,11 +106,11 @@ impl Cue {
 static HERE: Mutex<Weak<Others>> = Mutex::new(Weak::new());
 
 /// Plays sounds outside of calls. The speakers are only open while there is something to play.
-fn alone(cues: &Receiver<Cue>) {
+fn alone(cues: &Receiver<Playing>) {
     while let Ok(first) = cues.recv() {
         let all = Arc::new(Others::default());
-        all.cue(first.sound());
-        play_out(&all, || cues.try_iter().for_each(|c| all.cue(c.sound())));
+        all.cue(first);
+        play_out(&all, || cues.try_iter().for_each(|c| all.cue(c)));
     }
 }
 
@@ -96,7 +118,7 @@ fn alone(cues: &Receiver<Cue>) {
 fn play_out(all: &Arc<Others>, mut more: impl FnMut()) {
     // Nobody looks for an echo here
     let (out, _) = channel();
-    let Some(_open) = cpal::default_host().default_output_device().and_then(|d| speak(&d, all, &out)) else { return };
+    let Some(_open) = device(&cpal::default_host(), &chosen().1, Host::default_output_device).and_then(|d| speak(&d, all, &out)) else { return };
     // Speakers that stop working never finish
     let began = Instant::now();
     while began.elapsed() < Duration::from_secs(10) {
@@ -110,13 +132,59 @@ fn play_out(all: &Arc<Others>, mut more: impl FnMut()) {
     std::thread::sleep(Duration::from_millis(150));
 }
 
+fn louder(s: i16, loud: f32) -> i16 {
+    (f32::from(s) * loud) as i16
+}
+
+// Which devices
+
+type Host = cpal::Host;
+/// The ids of the microphone and the speakers someone chose. `None` is what the system uses.
+type Chosen = (Option<String>, Option<String>);
+
+static CHOSEN: Mutex<Chosen> = Mutex::new((None, None));
+/// Counts changes, so that a call notices them.
+static CHOICES: AtomicU32 = AtomicU32::new(0);
+
+fn chosen() -> Chosen {
+    CHOSEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Uses these devices from now on, also in a call that is going on.
+pub fn choose(mic: Option<String>, speakers: Option<String>) {
+    *CHOSEN.lock().unwrap_or_else(PoisonError::into_inner) = (mic, speakers);
+    CHOICES.fetch_add(1, Relaxed);
+}
+
+/// The chosen device, or the system's while that one is not plugged in.
+fn device(host: &Host, id: &Option<String>, usual: impl Fn(&Host) -> Option<cpal::Device>) -> Option<cpal::Device> {
+    id.as_ref().and_then(|id| host.device_by_id(&id.parse().ok()?)).or_else(|| usual(host))
+}
+
+/// The microphones and the speakers there are: their ids and names.
+pub fn devices() -> [Vec<(String, String)>; 2] {
+    let host = cpal::default_host();
+    let named = |d: cpal::Device| Some((d.id().ok()?.to_string(), d.description().ok()?.name().to_owned()));
+    let mics = host.input_devices().map(|all| all.filter_map(named).collect());
+    let speakers = host.output_devices().map(|all| all.filter_map(named).collect());
+    [mics.unwrap_or_default(), speakers.unwrap_or_default()]
+}
+
 // What the others say
+
+/// A sound of the app's own, as far as it has not been played.
+struct Playing {
+    rings: bool,
+    sound: VecDeque<i16>,
+}
 
 /// Everything waiting to be played: 48 000 pairs a second, left and right.
 #[derive(Default)]
 pub struct Others {
     voices: Mutex<HashMap<String, Voice>>,
-    cues: Mutex<Vec<VecDeque<i16>>>,
+    cues: Mutex<Vec<Playing>>,
+    /// How loud people are. Those left out are at 1.
+    loud: Mutex<HashMap<String, f32>>,
 }
 
 #[derive(Default)]
@@ -132,15 +200,19 @@ const fn ms(n: usize) -> usize {
 
 impl Others {
     /// Adds a sound of the app's own.
-    fn cue(&self, sound: VecDeque<i16>) {
+    fn cue(&self, sound: Playing) {
         let mut all = self.cues.lock().unwrap_or_else(PoisonError::into_inner);
         // Many messages at once need not be louder than a few
         if all.len() < 3 {
             all.push(sound);
         }
     }
-    /// Adds what someone said.
-    pub fn say(&self, who: &str, sound: &[i16]) {
+    pub fn set_loud(&self, person: String, loud: f32) {
+        self.loud.lock().unwrap_or_else(PoisonError::into_inner).insert(person, loud);
+    }
+    /// Adds what someone said. `who` is one microphone of that person.
+    pub fn say(&self, who: &str, person: &str, sound: &[i16]) {
+        let loud = self.loud.lock().unwrap_or_else(PoisonError::into_inner).get(person).copied().unwrap_or(1.);
         let mut all = self.voices.lock().unwrap_or_else(PoisonError::into_inner);
         let v = all.entry(who.to_owned()).or_default();
         // The speakers' clock is never quite the network's. Quiet moments can go without anyone noticing.
@@ -148,7 +220,7 @@ impl Others {
         if v.waiting.len() > ms(60) && quiet {
             return;
         }
-        v.waiting.extend(sound);
+        v.waiting.extend(sound.iter().map(|s| louder(*s, loud)));
         if v.waiting.len() > ms(200) {
             let late = v.waiting.len() - ms(40);
             v.waiting.drain(..late);
@@ -169,6 +241,10 @@ impl Others {
             }
         }
         self.cues.lock().unwrap_or_else(PoisonError::into_inner).retain_mut(|c| {
+            if c.rings && !RINGING.load(Relaxed) {
+                return false;
+            }
+            let c = &mut c.sound;
             let n = out.len().min(c.len());
             for (o, s) in out.iter_mut().zip(c.drain(..n)) {
                 *o += f32::from(s) / 32_768.;
@@ -372,16 +448,24 @@ fn run(others: &Arc<Others>, shared: &Shared, mic: &NativeAudioSource, tell: imp
     let id = |d: Option<cpal::Device>| d.and_then(|d| d.id().ok());
     let (mut ear, mut mouth): (Open, Open) = (None, None);
     let (mut looked, mut lost, mut first): (Option<Instant>, bool, bool) = (None, false, true);
+    let mut choices = CHOICES.load(Relaxed);
     while !shared.stop.load(Relaxed) {
-        // People plug in headphones. Whatever the system uses is what we use.
+        // People plug in headphones. Unless they chose something, whatever the system uses is what we use.
+        if choices != CHOICES.load(Relaxed) {
+            (choices, looked) = (CHOICES.load(Relaxed), None);
+        }
         if lost || looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             looked = Some(Instant::now());
-            let (new_ear, new_mouth) = (host.default_input_device(), host.default_output_device());
-            if lost || ear.as_ref().map(|e| &e.0) != id(new_ear.clone()).as_ref() {
+            let (mic, speakers) = chosen();
+            // Looking for a chosen one takes a while, so not when it is open
+            let open = |o: &Open, id: &Option<String>| !lost && id.is_some() && o.as_ref().map(|o| o.0.to_string()) == *id;
+            let new_ear = if open(&ear, &mic) { None } else { Some(device(&host, &mic, Host::default_input_device)) };
+            let new_mouth = if open(&mouth, &speakers) { None } else { Some(device(&host, &speakers, Host::default_output_device)) };
+            if let Some(new_ear) = new_ear && (lost || ear.as_ref().map(|e| &e.0) != id(new_ear.clone()).as_ref()) {
                 drop(ear.take());
                 ear = new_ear.and_then(|d| Some((d.id().ok()?, listen(&d, &out)?)));
             }
-            if lost || mouth.as_ref().map(|m| &m.0) != id(new_mouth.clone()).as_ref() {
+            if let Some(new_mouth) = new_mouth && (lost || mouth.as_ref().map(|m| &m.0) != id(new_mouth.clone()).as_ref()) {
                 drop(mouth.take());
                 mouth = new_mouth.and_then(|d| Some((d.id().ok()?, speak(&d, others, &out)?)));
             }
@@ -655,8 +739,8 @@ mod tests {
             assert_eq!((f[22], f[34], u32::from_le_bytes(f[24..28].try_into().unwrap()), f.len() % 4), (2, 16, RATE, 0));
         }
         let o = Others::default();
-        let all = Cue::Message.sound();
-        o.cue(all.clone());
+        let all = Cue::Message.sound(1.).sound;
+        o.cue(Cue::Message.sound(1.));
         let mut heard = vec![];
         while !o.cues.lock().unwrap().is_empty() {
             let mut out = vec![0.; ms(10)];
@@ -665,9 +749,21 @@ mod tests {
         }
         assert!(heard.iter().zip(&all).all(|(a, b)| *a == f32::from(*b) / 32_768.));
         for _ in 0..50 {
-            o.cue(all.clone());
+            o.cue(Cue::Message.sound(0.5));
         }
         assert_eq!(o.cues.lock().unwrap().len(), 3);
+        let half = o.cues.lock().unwrap()[0].sound.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        assert!(half.abs_diff(all.iter().map(|s| s.unsigned_abs()).max().unwrap() / 2) <= 1);
+        // Ringing ends in the middle of the sound, and nothing else does
+        let o = Others::default();
+        o.cue(Cue::Ring.sound(1.));
+        o.cue(Cue::Startup.sound(1.));
+        RINGING.store(true, Relaxed);
+        o.mix(&mut [0.; ms(10)]);
+        assert_eq!(o.cues.lock().unwrap().len(), 2);
+        hush();
+        o.mix(&mut [0.; ms(10)]);
+        assert_eq!(o.cues.lock().unwrap().len(), 1);
     }
 
     /// Half a second of silence.
@@ -675,7 +771,7 @@ mod tests {
     #[ignore = "opens the real speakers"]
     fn the_speakers_open_only_for_a_sound() {
         let all = Arc::new(Others::default());
-        all.cue(vec![0; ms(500)].into());
+        all.cue(Playing { rings: false, sound: vec![0; ms(500)].into() });
         let began = Instant::now();
         play_out(&all, || {});
         let took = began.elapsed().as_millis();
@@ -688,12 +784,12 @@ mod tests {
         let o = Others::default();
         let mut out = vec![9.; ms(10)];
         for _ in 0..2 {
-            o.say("ann", &vec![8_192; ms(10)]);
+            o.say("ann", "1", &vec![8_192; ms(10)]);
         }
         o.mix(&mut out);
         assert!(out.iter().all(|s| *s == 0.), "waits for a little more");
         for who in ["ann", "ben", "ben", "ben"] {
-            o.say(who, &vec![8_192; ms(10)]);
+            o.say(who, "1", &vec![8_192; ms(10)]);
         }
         o.mix(&mut out);
         assert!(out.iter().all(|s| *s == 0.5));
@@ -702,13 +798,45 @@ mod tests {
         assert!(out.iter().all(|s| *s == 0.25));
         let waiting = |o: &Others| o.voices.lock().unwrap()["ann"].waiting.len();
         for _ in 0..100 {
-            o.say("ann", &vec![0; ms(10)]);
+            o.say("ann", "1", &vec![0; ms(10)]);
         }
         assert!(waiting(&o) <= ms(70), "silence does not pile up");
         for _ in 0..100 {
-            o.say("ann", &vec![8_192; ms(10)]);
+            o.say("ann", "1", &vec![8_192; ms(10)]);
         }
         assert!(waiting(&o) <= ms(200));
+    }
+
+    #[test]
+    fn people_can_be_louder_or_quieter() {
+        let o = Others::default();
+        o.set_loud("7".into(), 0.5);
+        o.set_loud("8".into(), 2.);
+        let mut out = vec![0.; ms(10)];
+        for (person, heard) in [("7", 0.125), ("8", 0.5), ("9", 0.25)] {
+            o.say("mic", person, &vec![8_192; ms(40)]);
+            o.mix(&mut out);
+            assert!(out.iter().all(|s| *s == heard), "{person}");
+            o.gone("mic");
+        }
+        // Too loud is as loud as it gets
+        o.say("mic", "8", &vec![30_000; ms(40)]);
+        o.mix(&mut out);
+        assert!(out.iter().all(|s| (*s - 1.).abs() < 0.001));
+    }
+
+    #[test]
+    #[ignore = "looks at the real devices"]
+    fn the_devices_have_names() {
+        let [mics, speakers] = devices();
+        println!("{mics:#?} {speakers:#?}");
+        let host = cpal::default_host();
+        for (id, _) in &speakers {
+            let found = device(&host, &Some(id.clone()), |_| None).unwrap();
+            assert_eq!(found.id().unwrap().to_string(), *id);
+        }
+        // One that is gone
+        assert!(device(&host, &Some("wasapi:gone".into()), Host::default_output_device).is_some());
     }
 
     #[test]
