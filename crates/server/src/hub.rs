@@ -3,7 +3,10 @@
 use serde_json::json;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 use tokio::sync::broadcast;
 
@@ -17,7 +20,9 @@ pub struct Sent {
 pub struct Hub {
     events: broadcast::Sender<Arc<Sent>>,
     connections: Mutex<HashMap<i64, HashMap<String, ClientPresence>>>,
-    voice: Mutex<HashMap<i64, VoiceState>>,
+    /// By person, one for each connection of theirs that is in a call. Others see the last.
+    voice: Mutex<HashMap<i64, Vec<(u64, VoiceState)>>>,
+    numbers: AtomicU64,
 }
 
 #[derive(Default)]
@@ -84,6 +89,7 @@ impl Hub {
             events: broadcast::channel(HUB_CAPACITY).0,
             connections: Mutex::new(HashMap::new()),
             voice: Mutex::new(HashMap::new()),
+            numbers: AtomicU64::new(1),
         }
     }
 
@@ -148,56 +154,83 @@ impl Hub {
         }
     }
 
-    pub fn voice_of(&self, user_id: i64) -> Option<VoiceState> {
-        self.voice.lock().ok()?.get(&user_id).copied()
+    fn voice(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Vec<(u64, VoiceState)>>> {
+        self.voice.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub fn voice_of(&self, user_id: i64) -> Option<VoiceState> {
+        Some(self.voice().get(&user_id)?.last()?.1)
+    }
+
+    /// A number for a new connection.
+    pub fn number(&self) -> u64 {
+        self.numbers.fetch_add(1, Relaxed)
+    }
+
+    /// Sets it for all connections of someone. Whether that changed what others see.
     pub fn set_voice(&self, user_id: i64, state: Option<VoiceState>) -> bool {
-        let Ok(mut voice) = self.voice.lock() else {
-            return false;
+        let mut voice = self.voice();
+        let before = match state {
+            Some(next) => voice.insert(user_id, vec![(0, next)]),
+            None => voice.remove(&user_id),
         };
-        let before = voice.get(&user_id).copied();
-        match state {
-            Some(next) => {
-                voice.insert(user_id, next);
-            }
-            None => {
-                voice.remove(&user_id);
+        before.and_then(|all| Some(all.last()?.1)) != state
+    }
+
+    /// Sets it for one connection, and answers with what others should see now, if that changed.
+    pub fn voice_from(&self, user_id: i64, connection: u64, state: Option<VoiceState>) -> Option<Option<VoiceState>> {
+        let mut voice = self.voice();
+        let all = voice.entry(user_id).or_default();
+        let before = all.last().map(|one| one.1);
+        match (state, all.iter_mut().find(|one| one.0 == connection)) {
+            (Some(next), Some(one)) if one.1.channel_id == next.channel_id => one.1 = next,
+            (next, _) => {
+                all.retain(|one| one.0 != connection);
+                all.extend(next.map(|next| (connection, next)));
             }
         }
-        before != state
+        let after = all.last().map(|one| one.1);
+        if all.is_empty() {
+            voice.remove(&user_id);
+        }
+        (before != after).then_some(after)
+    }
+
+    pub fn mute_voice(&self, user_id: i64) -> Option<VoiceState> {
+        let mut voice = self.voice();
+        let all = voice.get_mut(&user_id)?;
+        all.iter_mut().for_each(|one| one.1.muted = true);
+        Some(all.last()?.1)
+    }
+
+    fn voices(&self) -> Vec<(i64, VoiceState)> {
+        let voice = self.voice();
+        voice
+            .iter()
+            .filter_map(|(user, all)| Some((*user, all.last()?.1)))
+            .collect()
     }
 
     pub fn voice_snapshot(&self) -> Vec<serde_json::Value> {
-        self.voice.lock().map_or_else(
-            |_| Vec::new(),
-            |voice| {
-                voice
-                    .iter()
-                    .map(|(user, state)| voice_event(*user, Some(*state)))
-                    .collect()
-            },
-        )
+        let all = self.voices().into_iter();
+        all.map(|(user, state)| voice_event(user, Some(state))).collect()
     }
 
     pub fn voice_members(&self, channel_id: i64) -> Vec<i64> {
-        self.voice.lock().map_or_else(
-            |_| Vec::new(),
-            |voice| {
-                voice
-                    .iter()
-                    .filter(|(_, state)| state.channel_id == channel_id)
-                    .map(|(user, _)| *user)
-                    .collect()
-            },
-        )
+        let all = self.voices().into_iter();
+        all.filter(|(_, state)| state.channel_id == channel_id)
+            .map(|(user, _)| user)
+            .collect()
     }
 
-    pub fn publish(&self, event: serde_json::Value) {
-        let _ = self.events.send(Arc::new(Sent {
-            text: event.to_string(),
-            event,
-        }));
+    /// Everyone hears it, or only those in its `audience`. The list itself is not sent to anyone.
+    pub fn publish(&self, mut event: serde_json::Value) {
+        let audience = event.as_object_mut().and_then(|e| e.remove("audience"));
+        let text = event.to_string();
+        if let Some(audience) = audience {
+            event["audience"] = audience;
+        }
+        let _ = self.events.send(Arc::new(Sent { text, event }));
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Sent>> {
@@ -252,6 +285,26 @@ impl Hub {
 #[cfg(test)]
 mod presence_tests {
     use super::Hub;
+
+    #[test]
+    fn a_call_ends_with_the_connection_that_is_in_it() {
+        let hub = Hub::new();
+        let at = |channel_id| {
+            Some(super::VoiceState {
+                channel_id,
+                muted: false,
+                sharing: false,
+            })
+        };
+        let (one, two) = (hub.number(), hub.number());
+        assert_eq!(hub.voice_from(1, one, at(5)), Some(at(5)));
+        assert_eq!(hub.voice_from(1, two, None), None, "the other one is not in a call");
+        assert_eq!(hub.voice_from(1, two, at(6)), Some(at(6)));
+        assert_eq!(hub.voice_from(1, two, None), Some(at(5)), "the first one still is");
+        assert!(hub.mute_voice(1).unwrap().muted);
+        assert_eq!(hub.voice_from(1, one, None), Some(None));
+        assert_eq!(hub.voice_of(1), None);
+    }
 
     #[test]
     fn someone_is_away_when_all_their_apps_are() {

@@ -41,7 +41,7 @@ use iced::widget::{
 };
 use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, event, keyboard, task, window};
 use keep::{Keep, Key};
-use message::Message;
+use message::{Message, Part};
 use moving::Moving;
 use net::{
     Answer, Attached, Channel, Emoji, Fail, Gif, Gifs, Group, Line, Live, Msg, Page, Pass, Post, Session, Step, User,

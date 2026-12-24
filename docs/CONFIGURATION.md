@@ -9,7 +9,7 @@ over the dashboard, which then shows that setting as fixed.
 | `CHAT_ADDR` | Address and port to answer on. `0.0.0.0:3001` lets other computers connect | `127.0.0.1:3001` |
 | `CHAT_NAME` | What your community is called | Bunker |
 | `CHAT_INVITE_CODE` | The code for everyone, 12 characters or more | A random one |
-| `CHAT_OWNERS` | Usernames that are owners too. Make those accounts first: nobody can take these names afterwards | Whoever set the server up |
+| `CHAT_OWNERS` | Usernames that are owners too. Make those accounts first: nobody can take these names afterwards. Only owners can demote or disable other admins | Whoever set the server up |
 | `CHAT_RETENTION_DAYS` | Delete messages and files after this many days | Kept for good |
 | `CHAT_MAX_UPLOAD_MB` | Biggest file | No limit |
 | `CHAT_UPLOAD_BURST_GB`, `CHAT_UPLOAD_BURST_MINUTES` | Stop all uploads when this much arrives in this time | 10 in 60 |

@@ -4,6 +4,9 @@ mod writing;
 
 use super::*;
 
+/// How long until something is asked for again that could not be had.
+const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
 impl App {
     pub fn update(&mut self, m: Message) -> Task<Message> {
         match m {
@@ -24,6 +27,7 @@ impl App {
             Message::Enter => {
                 let g = &mut self.gate;
                 (g.busy, g.why) = (true, None);
+                g.sent = (g.server.trim().to_owned(), g.user.trim().to_owned());
                 if let Some(key) = g.old_key() {
                     return Task::perform(net::resume(key.clone()), Message::Entered);
                 }
@@ -46,12 +50,14 @@ impl App {
                 (self.gate.busy, self.gate.why) = (false, Some(f.why));
             }
             Message::Entered(Ok(s)) => {
+                let (server, user) = std::mem::take(&mut self.gate.sent);
+                (self.prefs.server, self.prefs.user) = (server.clone(), user.clone());
                 self.gate = Gate {
-                    server: std::mem::take(&mut self.gate.server),
-                    user: std::mem::take(&mut self.gate.user),
+                    server,
+                    user,
                     ..Default::default()
                 };
-                (self.prefs.server, self.prefs.user) = (self.gate.server.trim().into(), self.gate.user.trim().into());
+                self.view = View::Chat;
                 self.prefs.save();
                 self.keep.put(s.key());
                 self.visit += 1;
@@ -75,6 +81,7 @@ impl App {
                     asking: None,
                     moves: BTreeMap::new(),
                     moved: 0,
+                    turns: HashMap::new(),
                     pictures: HashMap::new(),
                     emojis: vec![],
                     panel: None,
@@ -161,8 +168,14 @@ impl App {
                 h.users = all;
                 return self.pictures();
             }
+            Message::Users(Err(f)) => return self.later(Part::Users, f),
+            Message::Channels(Err(f)) => return self.later(Part::Channels, f),
+            Message::Emojis(Err(f)) => return self.later(Part::Emojis, f),
+            Message::Again(part) => return self.fetch(part),
             Message::Channels(Ok((channels, groups))) => {
                 (h.channels, h.groups) = (channels, groups);
+                let unread: HashSet<_> = h.channels.iter().filter(|c| c.unread > 0).map(|c| c.id).collect();
+                h.called.retain(|id| unread.contains(id));
                 let gone = h.now.is_none_or(|id| h.channel(id).is_none());
                 if gone {
                     h.now = h.channels.iter().find(|c| c.kind == "text").map(|c| c.id);
@@ -173,9 +186,11 @@ impl App {
                 }
                 return self.load();
             }
-            Message::History(id, before, Ok(page)) => {
+            Message::History(id, before, Ok(mut page)) => {
                 let log = h.logs.entry(id).or_default();
                 log.loading = false;
+                let gone = std::mem::take(&mut log.gone);
+                page.messages.retain(|m| !gone.contains(&m.id));
                 // Some may have been let go of meanwhile, and then this page no longer fits
                 if before.is_some_and(|before| log.msgs.keys().next().is_none_or(|first| *first > before)) {
                     return Task::none();
@@ -183,15 +198,16 @@ impl App {
                 log.more = page.has_more;
                 if before.is_none() {
                     // Keep only what arrived while the page was on its way
-                    let newest = page.messages.last().map_or(0, |m| m.id);
-                    log.msgs.retain(|&id, _| id > newest);
+                    let asked = log.asked;
+                    log.msgs.retain(|&id, _| id > asked);
                     log.fresh = true;
                 }
                 log.msgs.extend(page.messages.into_iter().map(|m| (m.id, m)));
                 return Task::batch([self.seen(), self.pictures(), self.pose()]);
             }
-            Message::History(id, _, Err(f)) => {
-                h.logs.entry(id).or_default().loading = false;
+            Message::History(id, before, Err(f)) => {
+                let log = h.logs.entry(id).or_default();
+                (log.loading, log.failed) = (false, before.is_none());
                 self.fail(f);
             }
             Message::Step(id, key, step) => match step {
@@ -201,6 +217,9 @@ impl App {
                     }
                 }
                 Step::Sent(m) => {
+                    if let Some((_, post)) = h.moves.get_mut(&key).and_then(|m| m.post.as_mut()) {
+                        post.went();
+                    }
                     h.put(m);
                     return self.pictures();
                 }
@@ -217,7 +236,23 @@ impl App {
                     }
                 }
             },
-            Message::Stop(key) => drop(h.moves.remove(&key)),
+            // Also comes when it is done
+            Message::Stop(key) => {
+                if let Some((id, post)) = h.moves.remove(&key).and_then(|m| m.post)
+                    && !post.over()
+                {
+                    h.give_back(id, post);
+                }
+            }
+            Message::NoPicture(path) => {
+                return self.ask(tokio::time::sleep(AGAIN), move |()| Message::PictureAgain(path.clone()));
+            }
+            Message::PictureAgain(path) => {
+                if let Some(None) = h.pictures.get(&path) {
+                    h.pictures.remove(&path);
+                }
+                return self.pictures();
+            }
             Message::Picture(path, mut p) => {
                 if let Some(p) = p.as_mut().filter(|p| p.moves()) {
                     let taken: usize = h.pictures.values().flatten().map(Picture::bytes).sum();
@@ -247,13 +282,11 @@ impl App {
                 for log in h.logs.values_mut() {
                     (log.fresh, log.loading) = (false, false);
                 }
-                let s = h.s.clone();
-                let ring = self.ring_on();
                 let all = Task::batch([
-                    ring,
-                    self.ask(s.clone().users(), Message::Users),
-                    self.ask(s.clone().emojis(), Message::Emojis),
-                    self.ask(s.channels(), Message::Channels),
+                    self.ring_on(),
+                    self.fetch(Part::Users),
+                    self.fetch(Part::Emojis),
+                    self.fetch(Part::Channels),
                 ]);
                 // Not in a call says nothing: another window of ours may be in one
                 if self.call.is_some() {
@@ -304,6 +337,9 @@ impl App {
             Live::MessageDelete { channel_id, id } => {
                 if let Some(log) = h.logs.get_mut(&channel_id) {
                     log.msgs.remove(&id);
+                    if log.loading {
+                        log.gone.push(id);
+                    }
                 }
                 h.editing.take_if(|e| e.id == id);
                 h.asking.take_if(|a| a.0 == id);
@@ -333,6 +369,15 @@ impl App {
                     m.reactions.retain(|r| !r.user_ids.is_empty());
                 }
                 return self.pictures();
+            }
+            Live::Read { channel_id, message_id } => {
+                let newest = h.logs.get(&channel_id).and_then(|l| l.msgs.keys().next_back());
+                if newest.is_none_or(|n| *n <= message_id) {
+                    if let Some(c) = h.channels.iter_mut().find(|c| c.id == channel_id) {
+                        c.unread = 0;
+                    }
+                    h.called.remove(&channel_id);
+                }
             }
             Live::Poll { channel_id, id, poll } => {
                 if let Some(m) = h.msg(channel_id, id) {
@@ -410,11 +455,31 @@ impl App {
         Task::none()
     }
 
+    fn fetch(&mut self, part: Part) -> Task<Message> {
+        // Everything is asked for anyway when the connection is back
+        let Some(h) = self.home.as_ref().filter(|h| h.connected) else {
+            return Task::none();
+        };
+        let s = h.s.clone();
+        match part {
+            Part::Users => self.ask(s.users(), Message::Users),
+            Part::Channels => self.ask(s.channels(), Message::Channels),
+            Part::Emojis => self.ask(s.emojis(), Message::Emojis),
+            Part::Log => self.load(),
+        }
+    }
+
+    fn later(&mut self, part: Part, f: Fail) -> Task<Message> {
+        self.fail(f);
+        self.ask(tokio::time::sleep(AGAIN), move |()| Message::Again(part))
+    }
+
     fn follow(
         &mut self,
         channel: i64,
         label: Option<String>,
         size: u64,
+        post: Option<Post>,
         steps: impl iced::futures::Stream<Item = Step> + Send + 'static,
     ) -> Task<Message> {
         let visit = self.visit;
@@ -432,6 +497,7 @@ impl App {
                 label,
                 done: 0,
                 size,
+                post: post.map(|p| (channel, p)),
                 _stop: stop.abort_on_drop(),
             },
         );
@@ -445,6 +511,8 @@ impl App {
         if log.fresh || std::mem::replace(&mut log.loading, true) {
             return Task::none();
         }
+        log.failed = false;
+        log.asked = log.msgs.keys().next_back().copied().unwrap_or(0);
         let s = h.s.clone();
         self.ask(s.history(id, None), move |a| Message::History(id, None, a))
     }

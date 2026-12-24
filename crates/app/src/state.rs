@@ -1,4 +1,5 @@
 use super::*;
+use iced::futures::channel::oneshot;
 
 pub struct Ring {
     pub channel: i64,
@@ -16,6 +17,8 @@ pub struct Gate {
     pub new: bool,
     pub busy: bool,
     pub why: Option<String>,
+    /// The server and the name we are signing in with. What is typed meanwhile does not change that.
+    pub sent: (String, String),
     /// From the last time. It is used while no password is typed.
     pub key: Option<Key>,
 }
@@ -45,6 +48,8 @@ pub struct Home {
     pub asking: Option<(i64, Asking)>,
     pub moves: BTreeMap<u32, Move>,
     pub moved: u32,
+    /// By channel, what the next message there has to wait for.
+    pub turns: HashMap<i64, oneshot::Receiver<()>>,
     /// Pictures by their address on the server. `None` while one is on its way, or could not be had.
     pub pictures: HashMap<String, Option<Picture>>,
     pub emojis: Vec<Emoji>,
@@ -94,6 +99,28 @@ pub struct Draft {
     pub text: text_editor::Content,
     pub reply: Option<i64>,
     pub files: Vec<Attached>,
+    /// Could not be sent, but maybe the server has it and only its answer got lost.
+    pub again: Option<Post>,
+}
+
+impl Draft {
+    /// What is written, to be sent. The same thing again has the same number, so that it is not there twice.
+    pub fn post(self) -> Post {
+        let text = written(&self.text);
+        let same = |old: &Post| old.text == text && old.reply == self.reply && old.files.first() == self.files.first();
+        let (nonce, part) = match self.again.filter(same) {
+            Some(old) => (old.nonce, old.part),
+            None => (format!("{:016x}", rand::random::<u64>()), 0),
+        };
+        Post {
+            text,
+            reply: self.reply,
+            files: self.files,
+            gif: None,
+            nonce,
+            part,
+        }
+    }
 }
 
 pub struct Editing {
@@ -112,6 +139,8 @@ pub struct Move {
     pub label: String,
     pub done: u64,
     pub size: u64,
+    /// What is still to be sent, and to which channel.
+    pub post: Option<(i64, Post)>,
     pub _stop: task::Handle,
 }
 
@@ -121,6 +150,11 @@ pub struct Log {
     pub more: bool,
     pub fresh: bool,
     pub loading: bool,
+    pub failed: bool,
+    /// The newest one when the newest page was asked for. What the page leaves out up to there is gone.
+    pub asked: i64,
+    /// Deleted while a page was on its way that may still have them.
+    pub gone: Vec<i64>,
     /// Older ones were asked for, and are being looked at.
     pub back: bool,
 }
@@ -252,6 +286,7 @@ impl Home {
     /// Puts back what could not be sent, before anything written since.
     pub fn give_back(&mut self, channel: i64, post: Post) {
         let d = self.drafts.entry(channel).or_default();
+        d.again = Some(post.clone());
         let since = d.text.text();
         let text = if d.text.is_empty() {
             post.text

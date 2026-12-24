@@ -208,6 +208,11 @@ pub enum Live {
         emoji: String,
         on: bool,
     },
+    /// We read this far, here or in another window.
+    Read {
+        channel_id: i64,
+        message_id: i64,
+    },
     Poll {
         channel_id: i64,
         id: i64,
@@ -277,6 +282,33 @@ pub struct Post {
     pub files: Vec<Attached>,
     /// Goes instead of a file.
     pub gif: Option<Gif>,
+    /// With `part`, how the server recognizes a message that it already has.
+    pub nonce: String,
+    /// How many messages of this post are there already.
+    pub part: usize,
+}
+
+impl Post {
+    /// The first of its messages is there. The server takes one file with each.
+    pub fn went(&mut self) {
+        if !self.files.is_empty() {
+            self.files.remove(0);
+        }
+        (self.text, self.reply, self.gif) = (String::new(), None, None);
+        self.part += 1;
+    }
+
+    pub fn over(&self) -> bool {
+        self.text.is_empty() && self.reply.is_none() && self.files.is_empty()
+    }
+}
+
+/// Short messages go one after the other, or they could arrive in another order.
+#[derive(Default)]
+pub struct Turn {
+    pub before: Option<oneshot::Receiver<()>>,
+    /// Dropped when this one is done, however it ended.
+    pub _done: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Clone, Debug)]

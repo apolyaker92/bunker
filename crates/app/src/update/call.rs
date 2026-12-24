@@ -35,8 +35,13 @@ impl App {
             }
             Message::Passed(n, a) if n == self.calls => match (a, &mut self.call) {
                 (Ok(pass), Some(call)) => {
-                    let (line, events) = voice::join(pass.url, pass.token, self.audio, self.feed.clone());
-                    line.send(Command::Filter(self.prefs.noise_filter));
+                    let (line, events) = voice::join(
+                        pass.url,
+                        pass.token,
+                        self.audio,
+                        self.prefs.noise_filter,
+                        self.feed.clone(),
+                    );
                     if let Some(h) = &self.home {
                         let ours = h.loud_key("");
                         for (id, loud) in self

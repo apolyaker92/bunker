@@ -528,3 +528,44 @@ async fn admins_change_settings_and_invites_and_secrets_stay_inside() {
     assert_eq!(join("dave", CODE.into()).await, StatusCode::FORBIDDEN);
     assert_eq!(join("dave", "a-brand-new-code".into()).await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn only_an_owner_takes_away_an_admins_rights() {
+    let pool = db::open_memory().await.unwrap();
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
+    let (owner, owner_id) = register(&app, "olga").await;
+    let (bob, bob_id) = register(&app, "bob").await;
+    let (_, carol_id) = register(&app, "carol").await;
+    sqlx::query("UPDATE users SET role = 'admin', owner = (id = ?)")
+        .bind(owner_id)
+        .execute(&chat.db)
+        .await
+        .unwrap();
+    let put = |who: &str, id: i64, what: &'static str, body: serde_json::Value| {
+        let (app, who) = (app.clone(), who.to_owned());
+        async move {
+            call(&app, "PUT", &format!("/api/users/{id}/{what}"), Some(&who), Some(body))
+                .await
+                .0
+        }
+    };
+    let member = serde_json::json!({ "role": "member" });
+    let off = serde_json::json!({ "disabled": true });
+    assert_eq!(put(&bob, carol_id, "role", member.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        put(&bob, carol_id, "disabled", off.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(put(&owner, carol_id, "role", member.clone()).await, StatusCode::OK);
+    assert_eq!(
+        put(&bob, carol_id, "disabled", off).await,
+        StatusCode::OK,
+        "she is a member now"
+    );
+    assert_eq!(
+        put(&bob, bob_id, "role", member).await,
+        StatusCode::OK,
+        "anyone may step down"
+    );
+}

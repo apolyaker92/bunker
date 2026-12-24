@@ -37,6 +37,7 @@ pub async fn set_avatar(
     user: AuthUser,
     body: axum::body::Bytes,
 ) -> ApiResult<serde_json::Value> {
+    crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     if body.len() > MAX_AVATAR_BYTES {
         return Err(ApiError(
@@ -47,12 +48,6 @@ pub async fn set_avatar(
     if image_type(&body).is_none() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "Use a PNG, JPEG or WebP picture."));
     }
-    if !chat.allow(&format!("avatar:{}", user.id), 6, Duration::from_secs(60)) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Slow down. Try again in a minute.",
-        ));
-    }
     store_avatar(chat, user.id, Some(&body)).await
 }
 
@@ -61,6 +56,9 @@ pub async fn delete_avatar(State(state): State<Arc<AppState>>, user: AuthUser) -
 }
 
 async fn store_avatar(chat: &Chat, user_id: i64, bytes: Option<&[u8]>) -> ApiResult<serde_json::Value> {
+    if !chat.allow(&format!("avatar:{user_id}"), 6, Duration::from_secs(60)) {
+        return Err(crate::media::too_fast());
+    }
     let at = bytes.map(|_| now_ms());
     sqlx::query("UPDATE users SET avatar = ?, avatar_at = ? WHERE id = ?")
         .bind(bytes)

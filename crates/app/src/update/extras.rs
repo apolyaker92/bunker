@@ -193,18 +193,19 @@ impl App {
                 h.panel = None;
                 // Text that was being written stays there
                 let reply = h.drafts.get_mut(&id).and_then(|d| d.reply.take());
-                let steps = h.s.clone().say(
-                    id,
-                    Post {
+                let post = Post {
+                    gif: Some(gif),
+                    ..Draft {
                         reply,
-                        gif: Some(gif),
                         ..Default::default()
-                    },
-                );
+                    }
+                    .post()
+                };
+                let steps = h.s.clone().say(id, post.clone(), net::Turn::default());
                 let snap = operation::snap_to(LOG, scrollable::RelativeOffset::START);
                 return Task::batch([
                     snap,
-                    self.follow(id, Some("Sending a GIF".into()), 0, steps),
+                    self.follow(id, Some("Sending a GIF".into()), 0, Some(post), steps),
                     operation::focus(WRITE),
                 ]);
             }

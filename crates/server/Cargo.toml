@@ -27,3 +27,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 [dev-dependencies]
 tokio-tungstenite = "0.30.0"
 tower = { version = "0.5", features = ["util"] }
+
+[target."cfg(windows)".dependencies]
+win32job = "2.1.0"

@@ -238,13 +238,13 @@ impl App {
             // Everyone gets everyone's, so nobody may make them big
             let room = if path.starts_with("users/") { FACE_ROOM } else { ROOM };
             async move {
-                let bytes = s.picture(path.clone()).await;
+                let Ok(bytes) = s.picture(path.clone()).await else {
+                    return Message::NoPicture(path);
+                };
                 let p = tokio::task::spawn_blocking(move || bytes.and_then(|b| decode(&b, room))).await;
-                (path, p.ok().flatten())
+                Message::Picture(path, p.ok().flatten())
             }
         });
-        Task::run(all.buffer_unordered(6), move |(path, p)| {
-            Message::For(visit, Box::new(Message::Picture(path, p)))
-        })
+        Task::run(all.buffer_unordered(6), move |m| Message::For(visit, Box::new(m)))
     }
 }

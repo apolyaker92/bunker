@@ -111,7 +111,7 @@ fn older_messages_load_on_demand() {
                 text: format!("{n}"),
                 ..Default::default()
             };
-            let steps: Vec<_> = rt.block_on(p.home().s.clone().say(now, post).collect());
+            let steps: Vec<_> = rt.block_on(p.home().s.clone().say(now, post, net::Turn::default()).collect());
             assert!(matches!(steps[..], [Step::Sent(_)]));
         }
     }
@@ -374,4 +374,128 @@ fn only_the_newest_messages_stay_in_memory() {
     drop(ann.app.update(Message::History(now, Some(first), Ok(page))));
     let h = ann.app.home.as_ref().unwrap();
     assert!(count(h) == KEPT && h.logs[&now].more);
+}
+
+#[test]
+fn quick_messages_keep_their_order_and_go_only_once() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let all: Vec<String> = (0..6).map(|n| format!("number {n}")).collect();
+    for text in &all {
+        ann.says(text);
+    }
+    ann.until("all are there", |a| texts(a).len() == 6);
+    assert_eq!(ann.texts(), all);
+
+    // The server has it, but its answer got lost
+    let now = ann.home().now.unwrap();
+    ann.writes("once");
+    let post = ann.app.home.as_mut().unwrap().drafts.remove(&now).unwrap().post();
+    let send = |post: Post| -> Vec<Step> {
+        let s = ann.home().s.clone();
+        rt.block_on(s.say(now, post, net::Turn::default()).collect())
+    };
+    assert!(matches!(send(post.clone())[..], [Step::Sent(_)]));
+    let h = ann.app.home.as_mut().unwrap();
+    h.give_back(now, post.clone());
+    let again = h.drafts.remove(&now).unwrap().post();
+    assert_eq!((&again.nonce, again.part), (&post.nonce, 0));
+    h.give_back(now, post.clone());
+    ann.writes("something else");
+    let h = ann.app.home.as_mut().unwrap();
+    assert_ne!(h.drafts.remove(&now).unwrap().post().nonce, post.nonce);
+    let s = ann.home().s.clone();
+    let steps: Vec<_> = rt.block_on(s.say(now, again, net::Turn::default()).collect());
+    assert!(matches!(steps[..], [Step::Sent(_)]));
+    ann.says("the end");
+    ann.until("the end", |a| texts(a).last() == Some(&"the end"));
+    assert_eq!(ann.texts().iter().filter(|t| **t == "once").count(), 1);
+}
+
+#[test]
+fn what_was_missed_offline_is_caught_up() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    ann.says("one");
+    ann.until("it is sent", |a| texts(a).len() == 1);
+    let now = ann.home().now.unwrap();
+    // As if the newest message had been deleted while we were away
+    let h = ann.app.home.as_mut().unwrap();
+    let mut old = h.logs[&now].msgs.values().next().unwrap().clone();
+    (old.id, old.content) = (old.id + 1, "deleted meanwhile".into());
+    h.put(old);
+    assert_eq!(ann.texts().len(), 2);
+    let ready = || {
+        let (online, voice) = Default::default();
+        Message::Live(Live::Ready { online, voice })
+    };
+    ann.does(ready());
+    ann.until("it is gone", |a| texts(a) == ["one"]);
+
+    // The page is on its way when a message goes, and must not bring it back
+    let id = ann.number("one");
+    let msg = ann.home().logs[&now].msgs[&id].clone();
+    ann.app.home.as_mut().unwrap().logs.get_mut(&now).unwrap().loading = true;
+    ann.does(Message::Live(Live::MessageDelete { channel_id: now, id }));
+    let page = net::Page {
+        messages: vec![msg],
+        has_more: false,
+    };
+    ann.does(Message::History(now, None, Ok(page)));
+    assert!(ann.texts().is_empty());
+}
+
+#[test]
+fn what_could_not_be_loaded_is_tried_again() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    ann.says("one");
+    ann.until("it is sent", |a| texts(a).len() == 1);
+    let now = ann.home().now.unwrap();
+    let fail = || net::Fail::from("Can't reach the server.");
+    *ann.app.home.as_mut().unwrap().logs.get_mut(&now).unwrap() = Log::default();
+    ann.does(Message::History(now, None, Err(fail())));
+    assert!(!ann.sees("Loading"));
+    ann.click("These messages could not be loaded. Try again");
+    ann.until("they are there", |a| texts(a) == ["one"]);
+
+    ann.app.home.as_mut().unwrap().users.clear();
+    ann.does(Message::Users(Err(fail())));
+    ann.until("the people are there", |a| !a.home.as_ref().unwrap().users.is_empty());
+}
+
+#[test]
+fn reading_in_one_window_counts_in_the_other() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let mut other = Person::at(&rt, &at);
+    for m in [
+        Message::User("ann".into()),
+        Message::Pass("correct horse".into()),
+        Message::Enter,
+    ] {
+        other.does(m);
+    }
+    other.until("the second window", |a| {
+        a.home.as_ref().is_some_and(|h| h.now.is_some() && !h.users.is_empty())
+    });
+    ben.does(Message::People);
+    ben.click("ann");
+    ben.until("the conversation is open", |a| {
+        a.home
+            .as_ref()
+            .is_some_and(|h| h.now.and_then(|id| h.channel(id)).is_some_and(|c| c.dm))
+    });
+    ben.says("Hello");
+    let unread = |a: &App| {
+        let h = a.home.as_ref().unwrap();
+        h.channels.iter().find(|c| c.dm).map(|c| c.unread)
+    };
+    for p in [&mut ann, &mut other] {
+        p.until("one unread", |a| unread(a) == Some(1));
+    }
+    ann.click("BEN");
+    ann.until("Ann reads it", |a| unread(a) == Some(0));
+    other.until("read there too", |a| unread(a) == Some(0));
 }

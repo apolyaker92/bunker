@@ -1,4 +1,5 @@
 use super::*;
+use iced::futures::channel::oneshot;
 
 /// How many files go at a time. The server takes ten messages in ten seconds.
 const FILES: usize = 10;
@@ -87,29 +88,30 @@ impl App {
                 let Some(d) = h.drafts.get(&id) else {
                     return Task::none();
                 };
-                let text = written(&d.text);
-                if text.is_empty() && d.files.is_empty() {
+                if written(&d.text).is_empty() && d.files.is_empty() {
                     return Task::none();
                 }
-                let d = h.drafts.remove(&id).unwrap_or_default();
+                let post = h.drafts.remove(&id).unwrap_or_default().post();
                 h.panel = None;
-                let label = match d.files.as_slice() {
+                let label = match post.files.as_slice() {
                     [] => None,
                     [f] => Some(format!("Sending {}", f.name)),
                     many => Some(format!("Sending {} files", many.len())),
                 };
-                let size = d.files.iter().map(|f| f.size).sum();
-                let steps = h.s.clone().say(
-                    id,
-                    Post {
-                        text,
-                        reply: d.reply,
-                        files: d.files,
-                        gif: None,
-                    },
-                );
+                let size = post.files.iter().map(|f| f.size).sum();
+                // Nothing waits for a big file
+                let turn = if post.files.is_empty() {
+                    let (done, next) = oneshot::channel();
+                    net::Turn {
+                        before: h.turns.insert(id, next),
+                        _done: Some(done),
+                    }
+                } else {
+                    net::Turn::default()
+                };
+                let steps = h.s.clone().say(id, post.clone(), turn);
                 let snap = operation::snap_to(LOG, scrollable::RelativeOffset::START);
-                return Task::batch([snap, self.follow(id, label, size, steps)]);
+                return Task::batch([snap, self.follow(id, label, size, Some(post), steps)]);
             }
             Message::Reply(id) => {
                 let Some(now) = h.now else { return Task::none() };
@@ -195,9 +197,9 @@ impl App {
                 });
             }
             Message::Save(file, Some(to)) => {
-                let label = format!("Saving {}", file.name.as_deref().unwrap_or("file"));
+                let label = format!("Saving {}", flat(file.name.as_deref().unwrap_or("file")));
                 let steps = h.s.clone().save(file.id, to);
-                return self.follow(0, Some(label), file.size.unwrap_or(0), steps);
+                return self.follow(0, Some(label), file.size.unwrap_or(0), None, steps);
             }
             Message::React(id, emoji, on) => {
                 h.asking = None;
@@ -219,11 +221,7 @@ impl App {
                 }
                 return self.update(Message::Open(id));
             }
-            Message::Users(Err(f))
-            | Message::Channels(Err(f))
-            | Message::Directed(Err(f))
-            | Message::Done(Err(f))
-            | Message::Edited(_, Err(f)) => self.fail(f),
+            Message::Directed(Err(f)) | Message::Done(Err(f)) | Message::Edited(_, Err(f)) => self.fail(f),
             _ => {}
         }
         Task::none()

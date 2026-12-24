@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+pub enum Part {
+    Users,
+    Channels,
+    Emojis,
+    Log,
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Server(String),
@@ -19,6 +27,11 @@ pub enum Message {
     Step(i64, u32, Step),
     Done(Answer<()>),
     Picture(String, Option<Picture>),
+    /// It could not be had right now.
+    NoPicture(String),
+    PictureAgain(String),
+    /// Asks for something again that could not be had.
+    Again(Part),
     Open(i64),
     Older,
     Write(text_editor::Action),

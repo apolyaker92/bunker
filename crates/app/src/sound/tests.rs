@@ -174,8 +174,8 @@ fn the_devices_keep_the_pace() {
         mouth.default_output_config().unwrap()
     );
     let _open = (
-        listen(&ear, &out).unwrap(),
-        speak(&mouth, &Arc::default(), &out).unwrap(),
+        listen(&ear, &out, 0).unwrap(),
+        speak(&mouth, &Arc::default(), &out, 0).unwrap(),
     );
     std::thread::sleep(Duration::from_millis(500));
     news.try_iter().for_each(drop);
@@ -185,7 +185,8 @@ fn the_devices_keep_the_pace() {
         match n {
             News::Heard(s) => heard += s.len(),
             News::Played(s) => played += s.len() / 2,
-            News::Lost => panic!("lost a device"),
+            News::Lost(..) => panic!("lost a device"),
+            News::Found(_) => {}
         }
     }
     println!("{heard} heard and {played} played in 3 seconds");
@@ -349,4 +350,61 @@ fn other_rates_sound_the_same() {
         assert!((s.hypot(c) - 0.5).abs() < 0.01, "{from} to {to}: {}", s.hypot(c));
         assert!(power(&left) < -55., "{from} to {to}: {}", power(&left));
     }
+}
+
+#[test]
+fn loud_voices_are_not_cut_off() {
+    let o = Others::default();
+    o.set_loud("8".into(), 2.);
+    let mut out = vec![0.; ms(10)];
+    let mut last = 0.;
+    for level in [10_000, 14_000, 18_000, 22_000] {
+        o.say("mic", "8", &vec![level; ms(40)]);
+        o.mix(&mut out);
+        assert!(out[0] > last && out[0] <= 1., "{level}: {}", out[0]);
+        last = out[0];
+        o.gone("mic");
+    }
+}
+
+#[test]
+fn a_noisy_speaker_catches_up() {
+    let o = Others::default();
+    let waiting = || o.voices.lock().unwrap()["ann"].waiting.len();
+    o.say("ann", "1", &vec![3_000; ms(180)]);
+    let mut out = vec![0.; ms(10)];
+    for _ in 0..1_000 {
+        o.say("ann", "1", &vec![3_000; ms(10)]);
+        o.mix(&mut out);
+        assert!(out.iter().all(|s| (*s - 3_000. / 32_768.).abs() < 1e-4), "no gaps");
+    }
+    assert!(waiting() <= ms(90) && waiting() % 2 == 0, "{}", waiting());
+}
+
+#[test]
+fn a_device_that_fails_is_tried_less_and_less() {
+    let id = |n: &str| Some(format!("wasapi:{n}").parse::<DeviceId>().unwrap());
+    let (mut s, began) = (Side::<()>::default(), Instant::now());
+    let at = |secs| began + Duration::from_secs(secs);
+    let mut tries = vec![];
+    for sec in 0..100 {
+        s.take(id("a"), Some(()), at(sec), |(), _| {
+            tries.push(sec);
+            None
+        });
+    }
+    assert!(tries.len() < 9 && tries[..3] == [0, 2, 6], "{tries:?}");
+    assert!(s.silent() && !s.silent(), "it is said once");
+    // Another one is tried at once
+    s.take(id("b"), Some(()), at(100), |(), _| Some(()));
+    let turn = s.turn;
+    s.lost(turn - 1, at(101));
+    assert!(s.open.is_some(), "that was the one before");
+    // It worked for a while, so it gets another chance immediately
+    s.lost(turn, at(200));
+    assert!(s.silent(), "it is said again");
+    s.take(id("b"), Some(()), at(201), |(), _| Some(()));
+    assert!(s.open.is_some() && !s.silent());
+    s.take(None, None::<()>, at(300), |(), _| Some(()));
+    assert!(s.silent(), "it was unplugged");
 }

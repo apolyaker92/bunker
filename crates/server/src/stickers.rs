@@ -59,6 +59,7 @@ pub async fn create_sticker(
     Query(query): Query<StickerQuery>,
     body: Bytes,
 ) -> ApiResult<Value> {
+    crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     let name = query.name.trim();
     if name.is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control) {
@@ -82,6 +83,7 @@ pub async fn create_sticker(
     if !chat.allow(&format!("sticker:{}", user.id), 10, Duration::from_secs(60)) {
         return Err(too_fast());
     }
+    crate::media::ensure_few_pictures(chat, user.id)?;
     let mine = sqlx::query("SELECT COUNT(*) AS n FROM stickers WHERE created_by = ? AND deleted_at IS NULL")
         .bind(user.id)
         .fetch_one(&chat.db)

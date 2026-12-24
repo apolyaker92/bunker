@@ -185,6 +185,10 @@ pub async fn get_access(State(state): State<Arc<AppState>>, user: AuthUser, Path
     user.require_admin()?;
     let chat = chat(&state);
     let channel = info(chat, id).await?;
+    // Not even that two people talk to each other is an admin's business
+    if channel.dm {
+        return Err(no_channel());
+    }
     if channel.server_id.is_some() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -217,6 +221,10 @@ pub async fn set_access(
     user.require_admin()?;
     let chat = chat(&state);
     let channel = info(chat, id).await?;
+    // Not even that two people talk to each other is an admin's business
+    if channel.dm {
+        return Err(no_channel());
+    }
     if channel.server_id.is_some() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -226,7 +234,7 @@ pub async fn set_access(
     if channel.pins {
         return Err(ApiError(StatusCode::BAD_REQUEST, "The pinned channel is permanent."));
     }
-    if channel.dm || channel.kind != "text" {
+    if channel.kind != "text" {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "Only text channels can be made private or read-only.",

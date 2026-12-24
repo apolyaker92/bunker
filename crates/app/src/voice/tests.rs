@@ -26,7 +26,7 @@ impl Guest {
     fn new(room: &str, name: &str) -> Self {
         let feed = Arc::<Feed>::default();
         feed.watch(true);
-        let (call, events) = join(URL.into(), pass(room, name), Audio::Silent, feed.clone());
+        let (call, events) = join(URL.into(), pass(room, name), Audio::Silent, true, feed.clone());
         Self {
             call: Some(call),
             events,
@@ -221,6 +221,7 @@ fn the_real_microphone_and_speakers_open() {
         URL.into(),
         pass(&format!("devices-{}", std::process::id()), "Ben"),
         Audio::Devices,
+        true,
         feed.clone(),
     );
     let mut ben = Guest {

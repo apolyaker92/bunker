@@ -9,8 +9,9 @@ pub use files::*;
 
 use crate::keep::Key;
 use iced::futures::channel::mpsc::{Sender, UnboundedSender, unbounded};
+use iced::futures::channel::oneshot;
 use iced::futures::{SinkExt, Stream, StreamExt};
-use reqwest::{Method, RequestBuilder, Url};
+use reqwest::{Method, RequestBuilder, Response, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -20,12 +21,16 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Instant, sleep, timeout};
-use tokio_tungstenite::tungstenite::Message as Frame;
+use tokio_tungstenite::tungstenite::{Message as Frame, protocol::WebSocketConfig};
 
 pub const PICTURE_BYTES: u64 = 16 << 20;
 
 /// How long the live connection may be silent. We ask for an answer more often than that.
 const SILENCE: Duration = Duration::from_secs(45);
+
+/// The most the server may say at once, so that a broken one can't fill the memory.
+const ANSWER_BYTES: u64 = 16 << 20;
+const NEWS_BYTES: usize = 4 << 20;
 
 const STALL: Duration = Duration::from_secs(60);
 
@@ -132,10 +137,21 @@ pub fn address(typed: &str) -> Result<String, &'static str> {
     Ok(url.origin().ascii_serialization())
 }
 
+async fn whole(mut answer: Response, most: u64) -> Answer<Vec<u8>> {
+    let mut all = Vec::new();
+    while let Some(part) = answer.chunk().await.map_err(|_| "The server stopped answering.")? {
+        all.extend_from_slice(&part);
+        if all.len() as u64 > most {
+            return Err("The server's answer is too long.".into());
+        }
+    }
+    Ok(all)
+}
+
 async fn ask<T: DeserializeOwned>(r: RequestBuilder) -> Answer<T> {
     let answer = r.send().await.map_err(|_| "Can't reach the server.")?;
     let status = answer.status();
-    let body = answer.bytes().await.map_err(|_| "The server stopped answering.")?;
+    let body = whole(answer, ANSWER_BYTES).await?;
     if status.is_success() {
         return serde_json::from_slice(&body)
             .map_err(|_| "The server gave an answer this app does not understand.".into());
@@ -308,8 +324,12 @@ impl Session {
     }
 
     /// Sends a message. The server takes one file with each, so more files become more messages.
-    pub fn say(self, channel: i64, mut post: Post) -> impl Stream<Item = Step> + Send + 'static {
+    pub fn say(self, channel: i64, mut post: Post, turn: Turn) -> impl Stream<Item = Step> + Send + 'static {
         iced::stream::channel(16, async move |mut out: Sender<Step>| {
+            let Turn { before, _done } = turn;
+            if let Some(before) = before {
+                let _ = before.await;
+            }
             let mut before = 0;
             loop {
                 let id = match (&post.gif, post.files.first()) {
@@ -320,7 +340,9 @@ impl Session {
                 };
                 let sent = match id {
                     Ok(id) => {
-                        let body = json!({ "content": post.text, "replyTo": post.reply, "attachmentId": id });
+                        let nonce = (!post.nonce.is_empty()).then(|| format!("{}-{}", post.nonce, post.part));
+                        let body =
+                            json!({ "content": post.text, "replyTo": post.reply, "attachmentId": id, "nonce": nonce });
                         ask(self
                             .request(Method::POST, &format!("channels/{channel}/messages"))
                             .json(&body))
@@ -332,13 +354,11 @@ impl Session {
                     Ok(m) => drop(out.send(Step::Sent(m)).await),
                     Err(f) => return drop(out.send(Step::Returned(post, f)).await),
                 }
-                if !post.files.is_empty() {
-                    before += post.files.remove(0).size;
-                }
+                before += post.files.first().map_or(0, |f| f.size);
+                post.went();
                 if post.files.is_empty() {
                     return;
                 }
-                (post.text, post.reply) = (String::new(), None);
             }
         })
     }
@@ -500,7 +520,14 @@ impl Session {
 
     async fn listen(&self, frames: &mut (impl Stream<Item = String> + Unpin), out: &mut Sender<Live>) -> End {
         let url = format!("ws{}/api/ws", self.base.strip_prefix("http").unwrap_or(&self.base));
-        let Ok(Ok((mut socket, _))) = timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(url)).await
+        let limits = WebSocketConfig::default()
+            .max_message_size(Some(NEWS_BYTES))
+            .max_frame_size(Some(NEWS_BYTES));
+        let Ok(Ok((mut socket, _))) = timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async_with_config(url, Some(limits), false),
+        )
+        .await
         else {
             return End::Dropped;
         };

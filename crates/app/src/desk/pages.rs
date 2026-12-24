@@ -747,7 +747,7 @@ impl App {
             .id(key)
             .size(17)
             .padding([9, 12])
-            .secure(key == "livekitKeys")
+            .secure(matches!(key, "livekitKeys" | "giphyKeys" | "password"))
             .style(move |_, status| text_input::Style {
                 background: Color::TRANSPARENT.into(),
                 border: iced::border::width(2).color(match status {

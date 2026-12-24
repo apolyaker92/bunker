@@ -254,7 +254,7 @@ function person(p) {
       p.disabled
         ? button("Turn account on", send(`/api/users/${p.id}/disabled`, { disabled: false }, "Saved"), "plain")
         : careful("Turn account off", `${p.displayName} will be signed out and can't come back until you turn it on.`, send(`/api/users/${p.id}/disabled`, { disabled: true }, "Saved")),
-      form("form.row", [field("New password", "password", { type: "text", required: true, minLength: 8, maxLength: 128 })], "Set password", async (v, f) => {
+      form("form.row", [field("New password", "password", { type: "password", required: true, minLength: 8, maxLength: 128, autocomplete: "new-password" })], "Set password", async (v, f) => {
         await ask("PUT", `/api/admin/users/${p.id}/password`, { newPassword: v.password });
         f.reset();
         say(`Saved. ${p.displayName} is signed out everywhere and signs in with it.`);
@@ -371,7 +371,7 @@ async function settings() {
       !s.giphyKeys && el("a", { href: "https://developers.giphy.com/dashboard/", target: "_blank", rel: "noreferrer" }, "developers.giphy.com"), !s.giphyKeys && " and paste it here."),
     fixed("giphyKeys") ? el("p.dim", "It is set by an environment variable on the server.")
       : s.giphyKeys ? careful("Remove the key", "Searching GIFs stops working.", () => save({ giphyKeys: "" }))
-        : form("form.row", [field("Giphy API key", "giphyKeys", { required: true })], "Save", (v) => save(v)),
+        : form("form.row", [field("Giphy API key", "giphyKeys", { required: true, type: "password" })], "Save", (v) => save(v)),
 
     el("h2", "Files and messages"),
     form("form", [

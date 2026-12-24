@@ -149,3 +149,23 @@ fn what_someone_set_is_used_and_kept() {
     ann.does(Message::Set(Set::Person("7".into(), 1.)));
     assert!(ann.app.prefs.people.is_empty());
 }
+
+#[test]
+fn typing_while_signing_in_changes_nothing() {
+    let (rt, at) = server(None);
+    Person::joins(&rt, &at, "ann");
+    let mut p = Person::at(&rt, &at);
+    for m in [
+        Message::User("ann".into()),
+        Message::Pass("correct horse".into()),
+        Message::Enter,
+        Message::User("someone".into()),
+        Message::Server("elsewhere".into()),
+    ] {
+        p.does(m);
+    }
+    p.app.view = View::Desk;
+    p.until("signed in", |a| a.home.is_some());
+    assert_eq!((&p.app.prefs.user[..], &p.app.prefs.server[..]), ("ann", &at[..]));
+    assert!(matches!(p.app.view, View::Chat));
+}

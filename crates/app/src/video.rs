@@ -35,9 +35,21 @@ pub struct Feed {
     pub back: Notify,
 }
 
+/// The widest or highest picture that is shown as it is.
+const MOST: u32 = 4096;
+
 impl Feed {
     pub fn put(&self, b: &dyn VideoBuffer) {
         let (w, h) = (b.width(), b.height());
+        if w == 0 || h == 0 {
+            return;
+        }
+        // Someone's app may send any size, and graphics cards take no more than theirs
+        if w.max(h) > MOST {
+            let k = MOST as f32 / w.max(h) as f32;
+            let fit = |n: u32| ((n as f32 * k) as i32).clamp(2, MOST as i32);
+            return self.put(&b.to_i420().scale(fit(w), fit(h)));
+        }
         let mut px = std::mem::take(&mut *self.spare.lock().unwrap());
         px.resize((w * h * 4) as usize, 0);
         // "ABGR" is named from the high byte down: in memory it is red, green, blue, alpha
@@ -118,7 +130,8 @@ impl Primitive for Shot {
     type Pipeline = Gpu;
 
     fn prepare(&self, gpu: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue, room: &Rectangle, _: &Viewport) {
-        let Some(p) = self.0.latest() else {
+        let most = device.limits().max_texture_dimension_2d;
+        let Some(p) = self.0.latest().filter(|p| p.w.max(p.h) <= most) else {
             gpu.picture = None;
             return;
         };
@@ -258,5 +271,16 @@ impl Gpu {
             ],
         });
         self.picture = Some((texture, bind));
+    }
+}
+
+#[test]
+fn a_picture_of_any_size_can_be_shown() {
+    use livekit::webrtc::video_frame::I420Buffer;
+    let feed = Feed::default();
+    for (w, h) in [(640, 360), (16_000, 16), (16, 9_000)] {
+        feed.put(&I420Buffer::new(w, h));
+        let p = feed.latest().unwrap();
+        assert!(p.w.max(p.h) <= MOST && p.px.len() == (p.w * p.h * 4) as usize, "{p:?}");
     }
 }

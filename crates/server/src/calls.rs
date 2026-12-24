@@ -119,16 +119,44 @@ async fn start(program: PathBuf, config: String, dir: PathBuf) -> std::io::Resul
     let dir = std::path::absolute(dir)?;
     let path = dir.join("livekit.yaml");
     write_private(&path, config).await?;
-    let log = std::fs::File::create(dir.join("livekit.log"))?;
+    let log = open_log(&dir)?;
     println!("calls: starting {}", program.display());
-    tokio::process::Command::new(program)
+    let child = tokio::process::Command::new(program)
         .arg("--config")
         .arg(path)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         .kill_on_drop(true)
-        .spawn()
+        .spawn()?;
+    #[cfg(windows)]
+    if let Some(handle) = child.raw_handle() {
+        end_with_us(handle as isize);
+    }
+    Ok(child)
+}
+
+/// If this program is ended by force it can't stop LiveKit any more, so Windows is asked to do that. Elsewhere
+/// systemd and Docker do.
+#[cfg(windows)]
+fn end_with_us(program: isize) {
+    static JOB: std::sync::LazyLock<Option<win32job::Job>> = std::sync::LazyLock::new(|| {
+        let mut limits = win32job::ExtendedLimitInfo::new();
+        limits.limit_kill_on_job_close();
+        win32job::Job::create_with_limit_info(&limits).ok()
+    });
+    if let Some(job) = &*JOB {
+        let _ = job.assign_process(program);
+    }
+}
+
+/// Goes on in the same file, because why it stopped the last time is in there. A big one makes room for a new one.
+fn open_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let path = dir.join("livekit.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 << 20) {
+        let _ = std::fs::rename(&path, dir.join("livekit.old.log"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
 }
 
 /// The file has the secret, so other accounts on the computer should not read it.

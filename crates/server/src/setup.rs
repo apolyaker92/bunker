@@ -96,7 +96,7 @@ pub async fn finish(
     Json(request): Json<Setup>,
 ) -> ApiResult<Value> {
     let chat = chat(&state);
-    if !chat.allow("setup", 20, Duration::from_secs(600)) {
+    if !chat.allow(&format!("setup:{}", address.0), 20, Duration::from_secs(600)) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many attempts. Try again in ten minutes.",

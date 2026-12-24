@@ -23,15 +23,37 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 const SESSION_DAYS: i64 = 30;
 
 const FAILURE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
+/// For one name from one address: a stranger must not be able to keep someone else out.
 const MAX_USER_FAILURES: usize = 8;
 
+/// For one name from anywhere.
+const MAX_NAME_FAILURES: usize = 200;
+
 const MAX_ADDRESS_FAILURES: usize = 30;
+
+#[test]
+fn an_ipv6_network_counts_as_one_visitor() {
+    let one = |ip: &str| one_visitor(ip.parse().unwrap());
+    assert_eq!(one("2001:db8:1:2:3::4"), one("2001:db8:1:2:ffff::9"));
+    assert_ne!(one("2001:db8:1:2::4"), one("2001:db8:1:3::4"));
+    assert_eq!(one("::ffff:192.0.2.7"), "192.0.2.7");
+}
+
+#[test]
+fn names_cannot_turn_the_text_around_them() {
+    assert_eq!(clean_display_name("\u{202e} Ann\u{200f}").as_deref(), Some("Ann"));
+    assert_eq!(clean_display_name("\u{202e}"), None);
+}
 
 #[derive(Clone, Debug)]
 pub struct AuthUser {
@@ -105,14 +127,32 @@ fn valid_username(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
 }
 
+/// Characters nobody sees that change the direction of the text around them. With one, "photo\u{202e}gnp.exe" looks
+/// like a picture.
+pub(crate) fn turns_text(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub(crate) fn clean_display_name(raw: &str) -> Option<String> {
-    let name = raw.trim();
+    let name = raw.replace(turns_text, "");
+    let name = name.trim();
     (!name.is_empty() && name.chars().count() <= 32 && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
+
+/// Whoever has one IPv6 address has a whole network of them, and all of those count as one.
+fn one_visitor(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => {
+            let [a, b, c, d, ..] = ip.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+        ip => ip.to_string(),
+    }
 }
 
 /// Who is calling, as an address string. Tests that call the router directly
 /// have no address and all count as "local".
-pub struct ClientAddress(String);
+pub struct ClientAddress(pub String);
 
 impl<S: Send + Sync> FromRequestParts<S> for ClientAddress {
     type Rejection = std::convert::Infallible;
@@ -121,7 +161,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientAddress {
         let address = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
-            .map_or_else(|| "local".to_owned(), |info| info.0.ip().to_string());
+            .map_or_else(|| "local".to_owned(), |info| one_visitor(info.0.ip()));
         Ok(Self(address))
     }
 }
@@ -313,6 +353,14 @@ pub(crate) async fn create_account(
             .execute(&chat.db)
             .await;
     }
+    // What was said before they came is not news to them
+    let _ = sqlx::query(
+        "INSERT OR IGNORE INTO read_state (user_id, channel_id, last_read_id) \
+         SELECT ?, channel_id, MAX(id) FROM messages GROUP BY channel_id",
+    )
+    .bind(id)
+    .execute(&chat.db)
+    .await;
     let token = start_session(chat, id).await?;
     Ok(Json(json!({
         "token": token,
@@ -351,8 +399,11 @@ pub async fn login(
     if !valid_username(&request.username) {
         return Err(wrong);
     }
-    let user_key = format!("login:{}", request.username.to_lowercase());
-    if !chat.allow(&user_key, MAX_USER_FAILURES, FAILURE_WINDOW) {
+    let name = request.username.to_lowercase();
+    let (user_key, name_key) = (format!("login:{address}:{name}"), format!("login-name:{name}"));
+    if !chat.allow(&user_key, MAX_USER_FAILURES, FAILURE_WINDOW)
+        || !chat.allow(&name_key, MAX_NAME_FAILURES, FAILURE_WINDOW)
+    {
         return Err(too_many);
     }
     let found = sqlx::query(
@@ -371,6 +422,7 @@ pub async fn login(
         return Err(wrong);
     };
     chat.clear(&user_key);
+    chat.take_back(&name_key);
     chat.take_back(&address_key);
     if row.get::<Option<i64>, _>("disabled_at").is_some() {
         return Err(ApiError(
@@ -550,6 +602,7 @@ pub async fn update_me(
     user: AuthUser,
     Json(request): Json<ProfileRequest>,
 ) -> ApiResult<serde_json::Value> {
+    crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     if request.username.is_none() && request.display_name.is_none() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "Nothing to change."));

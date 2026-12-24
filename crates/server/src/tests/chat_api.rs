@@ -582,8 +582,12 @@ async fn direct_messages_private_and_read_only_channels() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let event: serde_json::Value = serde_json::from_str(events.try_recv().unwrap().text.as_str()).unwrap();
-    assert_eq!(event["audience"], serde_json::json!([bob_id, carol_id]));
+    let heard = events.try_recv().unwrap();
+    assert_eq!(heard.event["audience"], serde_json::json!([bob_id, carol_id]));
+    assert!(
+        !heard.text.contains("audience"),
+        "who else gets it is nobody's business"
+    );
 
     let (status, history) = call(&app, "GET", &path, Some(&carol), None).await;
     assert_eq!(status, StatusCode::OK);
@@ -1032,7 +1036,7 @@ async fn an_event_goes_to_nobody_when_its_audience_is_unknown() {
     let mut events = state.chat.hub.subscribe();
     let secret = serde_json::json!({ "type": "message", "text": "secret" });
     access::publish(&state.chat, dm, secret.clone()).await;
-    assert!(events.try_recv().unwrap().text.contains("audience"));
+    assert!(events.try_recv().unwrap().event["audience"].is_array());
     access::publish(&state.chat, 99_999, secret.clone()).await;
     state.chat.db.close().await;
     access::publish(&state.chat, dm, secret).await;
@@ -1082,4 +1086,83 @@ async fn nobody_reads_what_is_not_written_yet() {
     }
     say("two").await;
     assert_eq!(general().await["unread"], 1);
+}
+
+#[tokio::test]
+async fn a_message_sent_again_is_there_once() {
+    let app = chat_app().await;
+    let (alice, _) = register(&app, "alice").await;
+    let (bob, _) = register(&app, "bob").await;
+    let path = "/api/channels/1/messages";
+    let say = |token: String, body: serde_json::Value| {
+        let app = app.clone();
+        async move { call(&app, "POST", path, Some(&token), Some(body)).await }
+    };
+    let poll = serde_json::json!({ "content": "Lunch?", "nonce": "n1", "poll": { "options": ["Yes", "No"] } });
+    let (status, first) = say(alice.clone(), poll.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, again) = say(alice.clone(), poll).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["id"], again["id"]);
+    assert_eq!(again["poll"]["options"][1]["text"], "No");
+    let same = serde_json::json!({ "content": "hi", "nonce": "n1" });
+    assert_ne!(say(bob, same).await.1["id"], first["id"], "everyone has their own");
+    let (a, b) = tokio::join!(
+        say(alice.clone(), serde_json::json!({ "content": "x", "nonce": "n2" })),
+        say(alice.clone(), serde_json::json!({ "content": "x", "nonce": "n2" }))
+    );
+    assert_eq!(a.1["id"], b.1["id"]);
+    let (_, all) = call(&app, "GET", path, Some(&alice), None).await;
+    assert_eq!(all["messages"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn what_was_said_before_someone_came_is_not_unread() {
+    let app = chat_app().await;
+    let (alice, _) = register(&app, "alice").await;
+    let say = |text: &'static str| {
+        let (app, alice) = (app.clone(), alice.clone());
+        async move {
+            let body = serde_json::json!({ "content": text });
+            call(&app, "POST", "/api/channels/1/messages", Some(&alice), Some(body)).await
+        }
+    };
+    say("before").await;
+    let (bob, _) = register(&app, "bob").await;
+    let unread = || async {
+        let (_, all) = call(&app, "GET", "/api/channels", Some(&bob), None).await;
+        all["channels"][0]["unread"].clone()
+    };
+    assert_eq!(unread().await, 0);
+    say("after").await;
+    assert_eq!(unread().await, 1);
+}
+
+#[tokio::test]
+async fn a_channel_change_that_is_refused_changes_nothing() {
+    let app = chat_app().await;
+    let (admin, _) = register(&app, "alice").await;
+    let change = |name: &'static str, topic: String| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let body = serde_json::json!({ "name": name, "topic": topic });
+            let status = call(&app, "PATCH", "/api/channels/1", Some(&admin), Some(body)).await.0;
+            let (_, all) = call(&app, "GET", "/api/channels", Some(&admin), None).await;
+            let c = &all["channels"][0];
+            (status, c["name"].clone(), c["topic"].clone())
+        }
+    };
+    let before = "Everyone is welcome";
+    assert_eq!(
+        change("new", "x".repeat(121)).await,
+        (StatusCode::BAD_REQUEST, "general".into(), before.into())
+    );
+    assert_eq!(
+        change("lounge", "x".into()).await,
+        (StatusCode::CONFLICT, "general".into(), before.into())
+    );
+    assert_eq!(
+        change("new", "x".into()).await,
+        (StatusCode::OK, "new".into(), "x".into())
+    );
 }

@@ -23,6 +23,9 @@ impl App {
             more: false,
             fresh: false,
             loading: false,
+            failed: false,
+            asked: 0,
+            gone: vec![],
             back: false,
         };
         let log = h.logs.get(&c.id).unwrap_or(&EMPTY);
@@ -42,7 +45,7 @@ impl App {
             );
         } else if log.fresh && log.msgs.is_empty() {
             list = list.push(text("Nothing here yet. Say something.").size(17).color(self.faint()));
-        } else if !log.fresh && log.msgs.is_empty() {
+        } else if !log.fresh && !log.failed && log.msgs.is_empty() {
             list = list.push(mono("Loading", 14., self.faint()));
         }
         let today = Local::now().date_naive();
@@ -54,6 +57,12 @@ impl App {
                 list = list.push(column![name, rule(Fill, iced::Length::Fixed(2.))].spacing(8));
             }
             list = list.push(self.message(h, c, m, at));
+        }
+        if log.failed {
+            let again = text("These messages could not be loaded. Try again")
+                .size(17)
+                .color(ORANGE);
+            list = list.push(plain(again).padding(0).on_press(Message::Again(Part::Log)));
         }
         // Measured from the bottom: new messages show at once, and older ones on top don't move the rest
         let log = scrollable(list).anchor_bottom().id(LOG).width(Fill).height(Fill);
@@ -190,7 +199,7 @@ impl App {
                 _ => mono("Picture", 14., self.faint()).into(),
             });
         } else if let Some(f) = &m.attachment {
-            let name = f.name.as_deref().unwrap_or("File");
+            let name = flat(f.name.as_deref().unwrap_or("File"));
             let line = row![
                 text(format!("{name}  {}", size(f.size.unwrap_or(0))))
                     .font(bold())

@@ -65,7 +65,11 @@ impl App {
         let p = &mut self.prefs;
         match s {
             Set::Hear(h) => p.hear = h,
-            Set::Sounds(loud) => p.sounds = loud,
+            // Kept when the mouse lets go: this comes for every step on the way
+            Set::Sounds(loud) => {
+                p.sounds = loud;
+                return;
+            }
             Set::Person(id, loud) => {
                 if let Some(key) = self.home.as_ref().map(|h| h.loud_key(&id)) {
                     if loud == 1. {

@@ -107,7 +107,10 @@ fn files_that_do_not_go_come_back() {
     });
     let key = *ann.home().moves.keys().next().unwrap();
     ann.does(Message::Stop(key));
+    let d = &ann.home().drafts[&now];
+    assert_eq!((d.text.text().trim_end(), d.files.len()), ("Look\nand then", 1));
     assert!(ann.home().moves.is_empty());
+    ann.does(Message::Detach(0));
     ann.says("after");
     ann.until("the next message goes", |a| texts(a).contains(&"after"));
     // Long enough for the rest of the file to go, if it still did
@@ -412,4 +415,17 @@ fn any_picture_becomes_a_small_square() {
         assert!(bytes.len() <= 200 * 1024, "{} bytes", bytes.len());
         assert_eq!((shown.w, shown.h), (side, side), "{path:?}");
     }
+}
+
+#[test]
+fn a_picture_that_could_not_be_had_is_tried_again() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let path = "media/none".to_owned();
+    ann.app.home.as_mut().unwrap().pictures.insert(path.clone(), None);
+    ann.does(Message::NoPicture(path.clone()));
+    assert!(ann.home().pictures.contains_key(&path));
+    ann.until("it may be asked for again", |a| {
+        !a.home.as_ref().unwrap().pictures.contains_key(&path)
+    });
 }

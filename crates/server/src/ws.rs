@@ -7,21 +7,32 @@
 use crate::{
     AppState, access,
     accounts::authenticate,
-    hub::{VoiceState, voice_event},
+    chat::Chat,
+    error::ApiError,
+    hub::{VoiceState, voice_event, voice_left},
 };
 use axum::{
     extract::{
         State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
+    http::StatusCode,
     response::Response,
 };
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME_BYTES: usize = 16 * 1024;
+/// Apps say something every 15 seconds. One that says nothing for this long is gone.
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+/// How often a connection is looked at: whether it still lives, and whether its session does.
+const CHECK: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 20_000 });
 
 pub async fn upgrade(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgrade) -> Response {
     upgrade
@@ -31,7 +42,21 @@ pub async fn upgrade(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgra
 }
 
 async fn send(socket: &mut WebSocket, value: Value) -> bool {
-    socket.send(Message::Text(value.to_string().into())).await.is_ok()
+    send_text(socket, &value.to_string()).await
+}
+
+async fn send_text(socket: &mut WebSocket, text: &str) -> bool {
+    timeout(SILENCE, socket.send(Message::Text(text.into())))
+        .await
+        .is_ok_and(|sent| sent.is_ok())
+}
+
+/// Tells those who may see the channel who is in its call.
+pub async fn announce(chat: &Chat, user_id: i64, state: Option<VoiceState>) {
+    match state {
+        Some(s) => access::publish(chat, s.channel_id, voice_event(user_id, state)).await,
+        None => chat.hub.publish(voice_event(user_id, None)),
+    }
 }
 
 async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
@@ -44,11 +69,11 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
             .filter(|value| value["type"] == "auth"),
         _ => None,
     };
-    let user = match auth.as_ref().and_then(|value| value["token"].as_str()) {
-        Some(token) => authenticate(&chat, token).await.ok(),
-        None => None,
-    };
-    let Some(user) = user else {
+    let token = auth
+        .and_then(|value| value["token"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let user = authenticate(&chat, &token).await.ok();
+    let Some(mut user) = user else {
         let _ = send(&mut socket, json!({ "type": "error", "message": "unauthorized" })).await;
         return;
     };
@@ -56,11 +81,15 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
     // Subscribe before announcing, so nothing sent in between is missed.
     let mut events = chat.hub.subscribe();
     chat.hub.connect_session(user.id, &user.session);
+    let number = chat.hub.number();
     let mut visible_voice = Vec::new();
+    // Those whom this app shows in a call. It hears when they leave, and nothing about calls it can't see.
+    let mut shown = HashSet::new();
     for event in chat.hub.voice_snapshot() {
         if let Some(id) = event["channelId"].as_i64()
             && access::ensure_read(&chat, &user, id).await.is_ok()
         {
+            shown.extend(event["userId"].as_i64());
             visible_voice.push(event);
         }
     }
@@ -77,10 +106,26 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
         return;
     }
 
+    let mut heard = Instant::now();
+    let mut check = tokio::time::interval(CHECK);
     loop {
         tokio::select! {
+            _ = check.tick() => {
+                if heard.elapsed() > SILENCE {
+                    break;
+                }
+                match authenticate(&chat, &token).await {
+                    Ok(now) => user = now,
+                    Err(ApiError(StatusCode::UNAUTHORIZED, _)) => {
+                        let _ = send(&mut socket, json!({ "type": "error", "message": "unauthorized" })).await;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else { break };
+                heard = Instant::now();
                 match message {
                     Message::Text(text) => {
                         let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
@@ -116,8 +161,8 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                                         })
                                     }
                                 };
-                                if chat.hub.set_voice(user.id, next) {
-                                    chat.hub.publish(voice_event(user.id, next));
+                                if let Some(seen) = chat.hub.voice_from(user.id, number, next) {
+                                    announce(&chat, user.id, seen).await;
                                 }
                             }
                             Some("typing") => {
@@ -160,17 +205,23 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                             }
                             continue;
                         }
-                        // Voice presence in a server is visible only to its members.
-                        if event["type"] == "voice"
-                            && let Some(id) = event["channelId"].as_i64()
-                                && access::ensure_read(&chat, &user, id).await.is_err() { continue; }
-                        if event["audience"]
+                        let for_us = event["audience"]
                             .as_array()
-                            .is_some_and(|people| !people.iter().any(|id| *id == user.id))
+                            .is_none_or(|people| people.iter().any(|id| *id == user.id));
+                        if event["type"] == "voice"
+                            && let Some(who) = event["userId"].as_i64()
                         {
-                            continue;
+                            if for_us && event["channelId"].is_i64() {
+                                shown.insert(who);
+                            } else if !shown.remove(&who) {
+                                continue;
+                            } else if !for_us {
+                                // They went to a call that this person can't see
+                                if !send(&mut socket, voice_event(who, None)).await { break }
+                                continue;
+                            }
                         }
-                        if socket.send(Message::Text(sent.text.as_str().into())).await.is_err() { break }
+                        if for_us && !send_text(&mut socket, &sent.text).await { break }
                     }
                     // Too far behind to catch up: let the client reconnect and resync.
                     Err(RecvError::Lagged(_)) => {
@@ -183,8 +234,11 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
         }
     }
 
-    if chat.hub.disconnect(user.id, &user.session) && chat.hub.set_voice(user.id, None) {
-        chat.hub.publish(crate::hub::voice_left(user.id, "disconnected"));
+    chat.hub.disconnect(user.id, &user.session);
+    match chat.hub.voice_from(user.id, number, None) {
+        Some(None) => chat.hub.publish(voice_left(user.id, "disconnected")),
+        Some(seen) => announce(&chat, user.id, seen).await,
+        None => {}
     }
 }
 
@@ -294,6 +348,70 @@ mod revoked_session_tests {
 
         post(&app, "/api/auth/logout", Some(&first), json!({})).await;
         assert_eq!(outcome(&mut here).await, "closed");
+        server.abort();
+    }
+
+    async fn next(client: &mut Client, kind: &str) -> Value {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), client.next()).await;
+            let frame = frame.expect("nothing came").unwrap().unwrap();
+            if let Some(event) = frame.to_text().ok().and_then(|t| serde_json::from_str::<Value>(t).ok())
+                && event["type"] == kind
+            {
+                return event;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_end_with_their_connection_and_hidden_ones_look_like_leaving() {
+        let db = crate::db::open_memory().await.unwrap();
+        let chat = Arc::new(crate::chat::Chat::new(db, "calls-test".into()));
+        let app = crate::router(Arc::new(AppState { chat: chat.clone() }));
+        let mut who = vec![];
+        for name in ["anna", "bert", "cleo"] {
+            let body = json!({"username":name,"password":"correct horse battery","inviteCode":"calls-test"});
+            let made = post(&app, "/api/auth/register", None, body).await;
+            who.push((made["token"].as_str().unwrap().to_owned(), made["user"]["id"].clone()));
+        }
+        let dm = post(&app, "/api/dms", Some(&who[0].0), json!({ "userId": who[1].1 })).await["id"].clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = app.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+        let mut anna = connect(addr, &who[0].0).await;
+        let mut other = connect(addr, &who[0].0).await;
+        let mut cleo = connect(addr, &who[2].0).await;
+        let join = |channel: Value| Frame::Text(json!({"type":"voice","channelId":channel}).to_string().into());
+
+        anna.send(join(2.into())).await.unwrap();
+        assert_eq!(next(&mut cleo, "voice").await["channelId"], 2);
+        // Not in a call here says nothing about the other window
+        other.send(join(Value::Null)).await.unwrap();
+        anna.send(join(dm.clone())).await.unwrap();
+        let seen = next(&mut cleo, "voice").await;
+        assert_eq!((&seen["userId"], &seen["channelId"]), (&who[0].1, &Value::Null));
+        assert_eq!(chat.hub.voice_of(who[0].1.as_i64().unwrap()).unwrap().channel_id, dm);
+
+        // The call was never hers to see, so its end is not either: the next she hears of is the one after
+        anna.send(join(Value::Null)).await.unwrap();
+        anna.send(join(2.into())).await.unwrap();
+        assert_eq!(next(&mut cleo, "voice").await["channelId"], 2);
+        drop(anna);
+        assert_eq!(next(&mut cleo, "voice").await["reason"], "disconnected");
+        assert!(chat.hub.online_ids().contains(&who[0].1.as_i64().unwrap()));
+
+        // Signed out from outside this program
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+            .bind(who[2].1.as_i64())
+            .execute(&chat.db)
+            .await
+            .unwrap();
+        assert_eq!(outcome(&mut cleo).await, "unauthorized");
+        // Says nothing any more
+        tokio::time::sleep(SILENCE).await;
+        while outcome(&mut other).await == "open" {}
+        assert!(chat.hub.online_ids().is_empty());
         server.abort();
     }
 }

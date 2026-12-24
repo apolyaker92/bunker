@@ -5,7 +5,7 @@ use crate::{
     AppState,
     accounts::AuthUser,
     channels::valid_channel_name,
-    chat::chat,
+    chat::{Chat, chat},
     error::{ApiError, ApiResult, internal},
     hub::voice_event,
 };
@@ -25,6 +25,23 @@ async fn enabled_admins(db: &sqlx::SqlitePool) -> Result<i64, ApiError> {
         .await
         .map(|row| row.get::<i64, _>("n"))
         .map_err(internal)
+}
+
+/// Only an owner may take away an admin's rights or account: otherwise an admin could first make another one a
+/// member, and then do anything to them. Servers from before there were owners have none.
+async fn may_lower(chat: &Chat, user: &AuthUser, target: i64) -> Result<(), ApiError> {
+    let owned: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE owner = 1 AND disabled_at IS NULL)")
+        .fetch_one(&chat.db)
+        .await
+        .map_err(internal)?;
+    if user.owner || user.id == target || !owned {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Only an owner can do that to another admin.",
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,8 +74,11 @@ pub async fn set_role(
         ));
     }
     let was_admin = found.get::<String, _>("role") == "admin";
-    if was_admin && request.role == "member" && enabled_admins(&chat.db).await? <= 1 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "There must always be one admin."));
+    if was_admin && request.role == "member" {
+        may_lower(chat, &user, target).await?;
+        if enabled_admins(&chat.db).await? <= 1 {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "There must always be one admin."));
+        }
     }
     sqlx::query("UPDATE users SET role = ? WHERE id = ?")
         .bind(&request.role)
@@ -104,8 +124,11 @@ pub async fn set_disabled(
             "The owner's account cannot be disabled.",
         ));
     }
-    if request.disabled && found.get::<String, _>("role") == "admin" && enabled_admins(&chat.db).await? <= 1 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "There must always be one admin."));
+    if request.disabled && found.get::<String, _>("role") == "admin" {
+        may_lower(chat, &user, target).await?;
+        if enabled_admins(&chat.db).await? <= 1 {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "There must always be one admin."));
+        }
     }
     let at = request.disabled.then(crate::db::now_ms);
     sqlx::query("UPDATE users SET disabled_at = ? WHERE id = ?")
@@ -193,32 +216,31 @@ pub async fn rename_channel(
                 "That name is kept for direct messages and servers. Choose another.",
             ));
         }
-        let result = sqlx::query("UPDATE channels SET name = ?, server_channel_name = ? WHERE id = ?")
-            .bind(server.map_or_else(|| name.clone(), |server| format!("server-{server}-{name}")))
-            .bind(server.map(|_| name.clone()))
-            .bind(id)
-            .execute(&chat.db)
-            .await;
-        match result {
-            Ok(_) => {}
-            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
-                return Err(ApiError(StatusCode::CONFLICT, "That channel already exists."));
-            }
-            Err(error) => return Err(internal(error)),
-        }
     }
-    if let Some(topic) = &request.topic {
-        let topic = topic.trim();
-        if topic.chars().count() > 120 || topic.chars().any(char::is_control) {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "The topic is too long."));
-        }
-        sqlx::query("UPDATE channels SET topic = ? WHERE id = ?")
-            .bind(topic)
-            .bind(id)
-            .execute(&chat.db)
-            .await
-            .map_err(internal)?;
+    let topic = request.topic.as_deref().map(str::trim);
+    if topic.is_some_and(|topic| topic.chars().count() > 120 || topic.chars().any(char::is_control)) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "The topic is too long."));
     }
+    let full = request.name.as_ref().map(|name| match server {
+        Some(server) => format!("server-{server}-{name}"),
+        None => name.clone(),
+    });
+    sqlx::query(
+        "UPDATE channels SET name = COALESCE(?, name), topic = COALESCE(?, topic), \
+         server_channel_name = COALESCE(?, server_channel_name) WHERE id = ?",
+    )
+    .bind(full)
+    .bind(topic)
+    .bind(request.name.as_ref().filter(|_| server.is_some()))
+    .bind(id)
+    .execute(&chat.db)
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Database(e) if e.is_unique_violation() => {
+            ApiError(StatusCode::CONFLICT, "That channel already exists.")
+        }
+        error => internal(error),
+    })?;
     let row = sqlx::query("SELECT COALESCE(server_channel_name, name) AS name, topic FROM channels WHERE id = ?")
         .bind(id)
         .fetch_one(&chat.db)
@@ -238,7 +260,10 @@ pub async fn rename_channel(
         user.id,
         "channel_edit",
         None,
-        &format!("{} ({})", row.get::<String, _>("name"), row.get::<String, _>("topic")),
+        &match server {
+            Some(server) => format!("channel {id} in server {server}"),
+            None => format!("{} ({})", row.get::<String, _>("name"), row.get::<String, _>("topic")),
+        },
     )
     .await;
     Ok(Json(json!({ "ok": true })))
@@ -305,7 +330,12 @@ pub async fn delete_channel(
         None => json!({ "type": "channel_delete", "id": id }),
     });
     chat.calls.check.notify_one();
-    crate::moderation::audit(chat, user.id, "channel_delete", None, &found.get::<String, _>("name")).await;
+    // Not everyone who reads the log may know what a private server's channels are called
+    let detail = server.map_or_else(
+        || found.get::<String, _>("name"),
+        |server| format!("channel {id} in server {server}"),
+    );
+    crate::moderation::audit(chat, user.id, "channel_delete", None, &detail).await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -326,7 +356,7 @@ pub async fn voice_admin(
     if !matches!(request.action.as_str(), "kick" | "mute") {
         return Err(ApiError(StatusCode::BAD_REQUEST, "An action is kick or mute."));
     }
-    let Some(current) = chat.hub.voice_of(request.user_id) else {
+    let Some(mut current) = chat.hub.voice_of(request.user_id) else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             "That person is not in a voice channel.",
@@ -338,9 +368,8 @@ pub async fn voice_admin(
         let (chat, who) = (state.chat.clone(), request.user_id);
         tokio::spawn(async move { crate::voice::remove(&chat, who, current.channel_id).await });
     } else {
-        let muted = crate::hub::VoiceState { muted: true, ..current };
-        chat.hub.set_voice(request.user_id, Some(muted));
-        chat.hub.publish(voice_event(request.user_id, Some(muted)));
+        current = chat.hub.mute_voice(request.user_id).unwrap_or(current);
+        crate::ws::announce(chat, request.user_id, Some(current)).await;
     }
     chat.hub.publish(json!({
         "type": "voice_admin",
@@ -368,7 +397,6 @@ pub async fn voice_admin(
 #[cfg(test)]
 mod delete_channel_tests {
     use super::*;
-    use crate::chat::Chat;
 
     #[tokio::test]
     async fn deleting_a_voice_channel_tells_the_people_in_it_to_hang_up() {

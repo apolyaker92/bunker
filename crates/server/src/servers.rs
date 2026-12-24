@@ -149,7 +149,7 @@ pub async fn create(
             "Use a server name of 1–64 characters and at most 200 members.",
         ));
     }
-    let mut tx = chat.db.begin().await.map_err(internal)?;
+    let mut tx = chat.db.begin_with("BEGIN IMMEDIATE").await.map_err(internal)?;
     let id = sqlx::query("INSERT INTO servers(name,owner_id,created_at) VALUES(?,?,?)")
         .bind(name)
         .bind(user.id)
@@ -198,6 +198,9 @@ pub async fn create_channel(
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     require_owner(chat, &user, id).await?;
+    if !chat.allow(&format!("server-change:{}", user.id), 60, Duration::from_secs(60)) {
+        return Err(crate::media::too_fast());
+    }
     if !crate::channels::valid_channel_name(&request.name) || !matches!(request.kind.as_str(), "text" | "voice") {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -234,7 +237,7 @@ pub async fn delete(State(state): State<Arc<AppState>>, user: AuthUser, Path(id)
     let chat = chat(&state);
     require_owner(chat, &user, id).await?;
     let audience = members(chat, id).await?;
-    let mut tx = chat.db.begin().await.map_err(internal)?;
+    let mut tx = chat.db.begin_with("BEGIN IMMEDIATE").await.map_err(internal)?;
     let channels: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels WHERE server_id=?")
         .bind(id)
         .fetch_all(&mut *tx)
@@ -280,10 +283,13 @@ pub async fn add_members(
     crate::moderation::ensure_active(&user)?;
     let chat = chat(&state);
     require_owner(chat, &user, id).await?;
+    if !chat.allow(&format!("server-change:{}", user.id), 60, Duration::from_secs(60)) {
+        return Err(crate::media::too_fast());
+    }
     if request.members.is_empty() || request.members.len() > 200 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "Choose between 1 and 200 people."));
     }
-    let mut tx = chat.db.begin().await.map_err(internal)?;
+    let mut tx = chat.db.begin_with("BEGIN IMMEDIATE").await.map_err(internal)?;
     for person in request.members {
         let enabled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id=? AND disabled_at IS NULL")
             .bind(person)
@@ -327,7 +333,7 @@ pub async fn remove_member(
     if target == user.id {
         return Err(ApiError(StatusCode::BAD_REQUEST, "The server owner cannot be removed."));
     }
-    let mut tx = chat.db.begin().await.map_err(internal)?;
+    let mut tx = chat.db.begin_with("BEGIN IMMEDIATE").await.map_err(internal)?;
     let channels: Vec<i64> = sqlx::query_scalar("SELECT id FROM channels WHERE server_id=?")
         .bind(id)
         .fetch_all(&mut *tx)

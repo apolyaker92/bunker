@@ -9,6 +9,8 @@ impl Session {
             .clone()
             .picture(url.into())
             .await
+            .ok()
+            .flatten()
             .ok_or("Can't get that GIF from Giphy.")?;
         let name = format!("{}.gif", if title.trim().is_empty() { "gif" } else { title.trim() });
         let r = self
@@ -113,22 +115,24 @@ impl Session {
         tokio::fs::rename(&part.0, to).await.map_err(full)
     }
 
-    pub async fn picture(self, path: String) -> Option<Vec<u8>> {
+    /// `None` if there is no such picture. After an error it may be there the next time.
+    pub async fn picture(self, path: String) -> Answer<Option<Vec<u8>>> {
         // Our session is only for our server
         let r = if at_giphy(&path) {
             HTTP.get(&path)
         } else {
             self.request(Method::GET, &path)
         };
-        let mut answer = r.send().await.ok()?.error_for_status().ok()?;
-        let mut all = Vec::new();
-        while let Some(part) = answer.chunk().await.ok()? {
-            all.extend_from_slice(&part);
-            if all.len() as u64 > PICTURE_BYTES {
-                return None;
-            }
+        let answer = r.send().await.map_err(|_| "Can't reach the server.")?;
+        match answer.status() {
+            s if s.is_success() => {}
+            s if s.is_server_error() || s == 429 => return Err("The server is busy.".into()),
+            _ => return Ok(None),
         }
-        Some(all)
+        if answer.content_length().is_some_and(|n| n > PICTURE_BYTES) {
+            return Ok(None);
+        }
+        whole(answer, PICTURE_BYTES).await.map(Some)
     }
 }
 
@@ -189,7 +193,7 @@ pub async fn look(paths: Vec<PathBuf>) -> (Vec<Attached>, Option<String>) {
 /// A name to suggest for a file from the server. It never leads to another folder.
 pub fn safe_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let name: String = last
+    let name: String = crate::words::flat(last)
         .chars()
         .filter(|c| !c.is_control() && !r#"<>:"|?*"#.contains(*c))
         .take(120)

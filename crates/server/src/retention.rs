@@ -1,5 +1,5 @@
 //! Removes for good what people deleted a day ago, and messages older than the `retentionDays` setting (0 keeps
-//! them), together with the files only they used. Stickers and profile pictures are not touched.
+//! them), together with the files only they used. Pictures of deleted stickers and emoji go once nothing shows them.
 
 use crate::chat::Chat;
 use serde_json::json;
@@ -12,6 +12,26 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub struct Purged {
     pub messages: u64,
     pub files: u64,
+}
+
+/// A few at a time: whoever sends something meanwhile has to wait until the database is free.
+async fn delete_messages(chat: &Chat, which: &str, before: i64) -> Result<u64, sqlx::Error> {
+    let find = format!("SELECT id FROM messages WHERE id > ? AND {which} ORDER BY id LIMIT 500");
+    let (mut last, mut gone) = (0, 0);
+    loop {
+        let ids: Vec<i64> = sqlx::query_scalar(&find)
+            .bind(last)
+            .bind(before)
+            .fetch_all(&chat.db)
+            .await?;
+        let Some(newest) = ids.last() else { return Ok(gone) };
+        last = *newest;
+        gone += sqlx::query("DELETE FROM messages WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(json!(ids).to_string())
+            .execute(&chat.db)
+            .await?
+            .rows_affected();
+    }
 }
 
 pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
@@ -30,24 +50,35 @@ pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
         .execute(&chat.db)
         .await?;
     remove_stale_partial_uploads(&chat.media_dir).await;
-    let deleted = sqlx::query("DELETE FROM messages WHERE deleted_at < ?")
-        .bind(now - DAY_MS)
-        .execute(&chat.db)
-        .await?
-        .rows_affected();
+    let deleted = delete_messages(chat, "deleted_at < ?", now - DAY_MS).await?;
     let days = chat.settings().retention_days;
-    let cutoff = if days > 0 { now - days * DAY_MS } else { 0 };
-
-    // Reactions go with their messages (ON DELETE CASCADE).
-    // Pinned messages are kept; an unpinned copy is cleared like any other.
-    let messages = sqlx::query(
-        "DELETE FROM messages WHERE created_at < ? AND (deleted_at IS NOT NULL \
-         OR channel_id NOT IN (SELECT id FROM channels WHERE pins = 1))",
-    )
-    .bind(cutoff)
-    .execute(&chat.db)
-    .await?
-    .rows_affected();
+    let mut messages = 0;
+    if days > 0 {
+        let cutoff = now - days * DAY_MS;
+        // Reactions go with their messages (ON DELETE CASCADE).
+        // Pinned messages are kept; an unpinned copy is cleared like any other.
+        let old = delete_messages(
+            chat,
+            "created_at < ? AND (deleted_at IS NOT NULL OR channel_id NOT IN (SELECT id FROM channels WHERE pins = 1))",
+            cutoff,
+        )
+        .await;
+        // Also when it went wrong halfway: some may be gone
+        if !matches!(old, Ok(0)) {
+            chat.hub.publish(json!({ "type": "purge", "before": cutoff }));
+        }
+        messages = old?;
+    }
+    for sql in [
+        "DELETE FROM stickers WHERE deleted_at < ? AND NOT EXISTS (SELECT 1 FROM messages WHERE sticker_id = stickers.id)",
+        "DELETE FROM emojis WHERE deleted_at < ?",
+        "DELETE FROM media WHERE kind = 'sticker' AND created_at < ? \
+         AND NOT EXISTS (SELECT 1 FROM stickers WHERE media_id = media.id) \
+         AND NOT EXISTS (SELECT 1 FROM emojis WHERE media_id = media.id) \
+         AND NOT EXISTS (SELECT 1 FROM reactions WHERE emoji IN ('stk:' || media.id, 'emo:' || media.id))",
+    ] {
+        sqlx::query(sql).bind(now - DAY_MS).execute(&chat.db).await?;
+    }
 
     // Attachments that no remaining message uses (a picture someone sent again
     // recently stays). One from today may be in a message that is still being written.
@@ -70,9 +101,6 @@ pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
             let _ = tokio::fs::remove_file(chat.media_dir.join(&id)).await;
         }
         files += 1;
-    }
-    if messages > 0 {
-        chat.hub.publish(json!({ "type": "purge", "before": cutoff }));
     }
     Ok(Purged {
         messages: messages + deleted,

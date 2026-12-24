@@ -73,6 +73,7 @@ pub async fn create(
             "Slow down. Try again in a minute.",
         ));
     }
+    crate::media::ensure_few_pictures(chat, user.id)?;
     let mine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM emojis WHERE created_by = ? AND deleted_at IS NULL")
         .bind(user.id)
         .fetch_one(&chat.db)

@@ -57,12 +57,14 @@ impl Cleaner {
                     f.reset();
                 }
             } else {
+                // Getting it ready takes long, but only once, and says nothing about how long it takes to work
+                let ready = match &mut self.filter {
+                    Some(f) => Ok(f),
+                    None => Filter::new().map(|f| self.filter.insert(f)),
+                };
                 let began = Instant::now();
                 let mut fine: Vec<f32> = now.iter().map(|s| f32::from(*s) / 32_768.).collect();
-                let done = match &mut self.filter {
-                    Some(f) => f.clean(&mut fine),
-                    None => Filter::new().and_then(|f| self.filter.insert(f).clean(&mut fine)),
-                };
+                let done = ready.and_then(|f| f.clean(&mut fine));
                 match done {
                     Ok(()) => now = fine.into_iter().map(whole).collect(),
                     Err(_) => {

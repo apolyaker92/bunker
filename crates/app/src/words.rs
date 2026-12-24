@@ -53,6 +53,13 @@ pub fn pieces<'a>(all: &'a str, emojis: &'a [Emoji], users: &'a [User], from_adm
         .collect()
 }
 
+/// Without the characters nobody sees that turn the text around: with one, "photo\u{202e}gnp.exe" looks like a picture.
+pub fn flat(name: &str) -> String {
+    let turns =
+        |c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    name.replace(turns, "")
+}
+
 /// What an emoji can be called.
 pub fn emoji_name(typed: &str) -> String {
     let all = typed.trim().chars().map(|c| {
@@ -80,7 +87,8 @@ pub fn editable(m: &Msg) -> bool {
 }
 
 pub fn when(ms: i64) -> DateTime<Local> {
-    DateTime::from_timestamp_millis(ms)
+    // Up to the year 9999. Near the end of time itself, our time zone would not fit any more.
+    DateTime::from_timestamp_millis(ms.clamp(0, 253_402_214_400_000))
         .unwrap_or_default()
         .with_timezone(&Local)
 }
@@ -100,4 +108,13 @@ pub fn size(bytes: u64) -> String {
         1024..1_048_576 => format!("{} KB", bytes / 1024),
         _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
     }
+}
+
+#[test]
+fn nothing_a_server_says_is_too_strange() {
+    for ms in [i64::MIN, -1, 0, i64::MAX, 8_210_266_876_799_999] {
+        let day = when(ms).date_naive();
+        assert!(!day_name(day, when(0).date_naive()).is_empty());
+    }
+    assert_eq!(flat("photo\u{202e}gnp.exe"), "photognp.exe");
 }

@@ -13,7 +13,11 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub async fn open(path: &Path) -> Result<SqlitePool, BoxError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        let mut folder = std::fs::DirBuilder::new();
+        // Everything anyone wrote is in there, so other accounts on the computer should not read it
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.recursive(true).create(parent)?;
     }
     let options = SqliteConnectOptions::new()
         .filename(path)

@@ -109,6 +109,7 @@ fn pictures_of_writing() {
             label: "Sending video.mp4".into(),
             done: 45,
             size: 100,
+            post: None,
             _stop: handle,
         },
     );

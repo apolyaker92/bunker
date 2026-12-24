@@ -95,7 +95,13 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
-pub fn join(url: String, token: String, audio: Audio, feed: Arc<Feed>) -> (Call, UnboundedReceiver<Event>) {
+pub fn join(
+    url: String,
+    token: String,
+    audio: Audio,
+    filter: bool,
+    feed: Arc<Feed>,
+) -> (Call, UnboundedReceiver<Event>) {
     let (commands, inbox) = unbounded();
     let (out, events) = unbounded();
     let (_here, left) = tokio::sync::oneshot::channel();
@@ -103,7 +109,7 @@ pub fn join(url: String, token: String, audio: Audio, feed: Arc<Feed>) -> (Call,
     let silent = muted.clone();
     RUNNING.fetch_add(1, Relaxed);
     RUNTIME.spawn(async move {
-        let end = run(url, token, audio, &feed, inbox, &out, silent, left).await;
+        let end = run(url, token, audio, filter, &feed, inbox, &out, silent, left).await;
         feed.clear();
         let _ = out.unbounded_send(Event::Ended(end.err()));
         RUNNING.fetch_sub(1, Relaxed);
@@ -136,6 +142,7 @@ async fn run(
     url: String,
     token: String,
     audio: Audio,
+    filter: bool,
     feed: &Arc<Feed>,
     inbox: UnboundedReceiver<Command>,
     out: &UnboundedSender<Event>,
@@ -166,7 +173,7 @@ async fn run(
         Audio::Devices => {
             let s = NativeAudioSource::new(AudioSourceOptions::default(), crate::sound::RATE, 1, 0);
             let out = out.clone();
-            sound = Some(Sound::open(s.clone(), muted, move |why| {
+            sound = Some(Sound::open(s.clone(), muted, filter, move |why| {
                 drop(out.unbounded_send(Event::Problem(why.into())))
             }));
             RtcAudioSource::Native(s)

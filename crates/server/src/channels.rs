@@ -50,10 +50,10 @@ pub async fn channels(State(state): State<Arc<AppState>>, user: AuthUser) -> Api
         "SELECT c.id, COALESCE(c.server_channel_name, c.name) AS name, c.server_id, c.topic, c.kind, c.private, c.readonly, c.dm, c.pins, \
            (SELECT cm.user_id FROM channel_members cm \
               WHERE cm.channel_id = c.id AND cm.user_id != ?1 LIMIT 1) AS peer_id, \
-           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id \
+           (SELECT COUNT(*) FROM (SELECT 1 FROM messages m WHERE m.channel_id = c.id \
               AND m.deleted_at IS NULL AND m.user_id != ?1 \
               AND m.id > COALESCE((SELECT last_read_id FROM read_state r \
-                                   WHERE r.user_id = ?1 AND r.channel_id = c.id), 0)) AS unread, \
+                                   WHERE r.user_id = ?1 AND r.channel_id = c.id), 0) LIMIT 1000)) AS unread, \
            COALESCE((SELECT MAX(id) FROM messages m \
                      WHERE m.channel_id = c.id AND m.deleted_at IS NULL), 0) AS last_id \
          FROM channels c \

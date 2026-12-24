@@ -139,6 +139,8 @@ pub struct NewMessage {
     attachment_id: Option<String>,
     reply_to: Option<i64>,
     poll: Option<crate::polls::NewPoll>,
+    /// Made up by the app. The same one again is the same message, sent again because the answer got lost.
+    nonce: Option<String>,
 }
 
 pub(crate) async fn load_message(db: &sqlx::SqlitePool, id: i64) -> Result<serde_json::Value, ApiError> {
@@ -188,6 +190,9 @@ pub async fn send(
             "A message needs text, a picture or a sticker.",
         ));
     }
+    if request.nonce.as_ref().is_some_and(|n| n.is_empty() || n.len() > 64) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "A nonce is 1 to 64 characters."));
+    }
     if let Some(poll) = &request.poll {
         poll.choices()?;
         if content.is_empty() || request.sticker_id.is_some() || request.attachment_id.is_some() {
@@ -206,6 +211,18 @@ pub async fn send(
     let channel_info = crate::access::ensure_text(chat, &user, channel_id).await?;
     if channel_info.readonly && user.role != "admin" {
         return Err(ApiError(StatusCode::FORBIDDEN, "Only admins can post in this channel."));
+    }
+    let sent_before = || async {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM messages WHERE channel_id = ? AND user_id = ? AND nonce = ?")
+            .bind(channel_id)
+            .bind(user.id)
+            .bind(&request.nonce)
+            .fetch_optional(&chat.db)
+            .await
+            .map_err(internal)
+    };
+    if let Some(id) = sent_before().await? {
+        return Ok(Json(load_message(&chat.db, id).await?));
     }
     if let Some(id) = request.sticker_id {
         let found = sqlx::query("SELECT 1 FROM stickers WHERE id = ? AND deleted_at IS NULL")
@@ -243,9 +260,10 @@ pub async fn send(
             ));
         }
     }
+    let mut tx = chat.db.begin().await.map_err(internal)?;
     let done = sqlx::query(
-        "INSERT INTO messages (channel_id, user_id, content, created_at, sticker_id, attachment_id, reply_to) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (channel_id, user_id, content, created_at, sticker_id, attachment_id, reply_to, nonce) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
     )
     .bind(channel_id)
     .bind(user.id)
@@ -254,12 +272,20 @@ pub async fn send(
     .bind(request.sticker_id)
     .bind(&request.attachment_id)
     .bind(request.reply_to)
-    .execute(&chat.db)
+    .bind(&request.nonce)
+    .execute(&mut *tx)
     .await
     .map_err(internal)?;
-    if let Some(poll) = &request.poll {
-        poll.save(&chat.db, done.last_insert_rowid()).await?;
+    if done.rows_affected() == 0 {
+        // Both came at the same moment, and the other one was first
+        drop(tx);
+        let id = sent_before().await?.ok_or_else(|| internal(sqlx::Error::RowNotFound))?;
+        return Ok(Json(load_message(&chat.db, id).await?));
     }
+    if let Some(poll) = &request.poll {
+        poll.save(&mut *tx, done.last_insert_rowid()).await?;
+    }
+    tx.commit().await.map_err(internal)?;
     let message = load_message(&chat.db, done.last_insert_rowid()).await?;
     crate::access::publish(chat, channel_id, json!({ "type": "message", "message": message })).await;
     Ok(Json(message))
@@ -321,6 +347,9 @@ pub async fn mark_read(
     Json(request): Json<ReadMarker>,
 ) -> ApiResult<serde_json::Value> {
     let chat = chat(&state);
+    if !chat.allow(&format!("read:{}", user.id), 60, Duration::from_secs(10)) {
+        return Err(crate::media::too_fast());
+    }
     crate::access::ensure_read(chat, &user, channel_id).await?;
     // No further than the newest message, and only forwards
     sqlx::query(
@@ -334,6 +363,9 @@ pub async fn mark_read(
     .execute(&chat.db)
     .await
     .map_err(internal)?;
+    chat.hub.publish(json!({
+        "type": "read", "channelId": channel_id, "messageId": request.message_id, "audience": [user.id],
+    }));
     Ok(Json(json!({ "ok": true })))
 }
 

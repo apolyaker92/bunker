@@ -34,7 +34,7 @@ const MAX_PAGE_BYTES: usize = 512 * 1024;
 const MAX_IMAGE_BYTES: usize = 1_500_000;
 const MAX_REDIRECTS: usize = 3;
 const CACHE_FOR: Duration = Duration::from_secs(60 * 60);
-const CACHE_MAX: usize = 200;
+const CACHE_BYTES: usize = 32 << 20;
 
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
@@ -59,13 +59,21 @@ pub fn is_public(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(mapped));
             }
-            let first = v6.segments()[0];
+            let [first, second, ..] = v6.segments();
+            // Addresses that lead to an IPv4 one, which could be anything: compatible, NAT64, 6to4 and Teredo
+            if v6.segments()[..6] == [0; 6]
+                || (first, second) == (0x64, 0xff9b)
+                || first == 0x2002
+                || (first, second) == (0x2001, 0)
+            {
+                return false;
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
-                || (first == 0x2001 && v6.segments()[1] == 0x0db8))
+                || (first == 0x2001 && second == 0x0db8))
         }
     }
 }
@@ -85,6 +93,9 @@ async fn safe_address(url: &Url) -> Result<(String, SocketAddr), ApiError> {
     }
     let host = url.host_str().ok_or_else(refused)?.to_owned();
     let port = url.port_or_known_default().ok_or_else(refused)?;
+    if !allow_private() && !matches!(port, 80 | 443) {
+        return Err(refused());
+    }
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|_| refused())?
@@ -121,6 +132,8 @@ fn client_for(host: &str, address: SocketAddr) -> Result<reqwest::Client, ApiErr
         return Ok(client.clone());
     }
     let client = reqwest::Client::builder()
+        // A proxy would look the name up again, and might reach what we may not
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6))
         .user_agent("Mozilla/5.0 (compatible; chat link preview)")
@@ -394,7 +407,8 @@ pub async fn preview(
         "image": image,
     });
     if let Ok(mut cached) = cache().lock() {
-        if cached.len() >= CACHE_MAX {
+        let size = |v: &Value| 1024 + v["image"].as_str().map_or(0, str::len);
+        if cached.values().map(|(_, v)| size(v)).sum::<usize>() + size(&value) > CACHE_BYTES {
             cached.clear();
         }
         cached.insert(key, (Instant::now(), value.clone()));
@@ -405,6 +419,21 @@ pub async fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_that_lead_to_an_inner_one_are_not_public() {
+        for ip in [
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
+            "2001:0:1::1",
+            "::7f00:1",
+            "::ffff:10.0.0.1",
+            "::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(is_public("2606:4700::1111".parse().unwrap()));
+    }
 
     #[test]
     fn youtube_videos_are_read_from_oembed() {

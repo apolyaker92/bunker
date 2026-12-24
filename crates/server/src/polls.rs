@@ -42,7 +42,7 @@ impl NewPoll {
         ))
     }
 
-    pub async fn save(&self, db: &SqlitePool, message_id: i64) -> Result<(), ApiError> {
+    pub async fn save(&self, db: impl sqlx::SqliteExecutor<'_>, message_id: i64) -> Result<(), ApiError> {
         sqlx::query("INSERT INTO polls (message_id, options, multiple) VALUES (?, ?, ?)")
             .bind(message_id)
             .bind(json!(self.choices()?).to_string())

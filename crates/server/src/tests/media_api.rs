@@ -1319,3 +1319,42 @@ async fn what_people_delete_goes_for_good_after_a_day() {
     assert_eq!((sent[0].1.exists(), sent[1].1.exists()), (false, true));
     let _ = std::fs::remove_dir_all(&chat.media_dir);
 }
+
+#[tokio::test]
+async fn pictures_of_deleted_stickers_go_once_nothing_shows_them() {
+    let state = chat_state().await;
+    let (chat, app) = (state.chat.clone(), router(state));
+    let (alice, _) = register(&app, "alice").await;
+    let make = |path: &'static str| {
+        let (app, alice) = (app.clone(), alice.clone());
+        async move { raw(&app, "POST", path, Some(&alice), png(9)).await.1 }
+    };
+    let (used, unused, emoji) = (
+        make("/api/stickers?name=used").await,
+        make("/api/stickers?name=unused").await,
+        make("/api/emojis?name=smile").await,
+    );
+    let body = serde_json::json!({ "stickerId": used["id"] });
+    let sent = call(&app, "POST", "/api/channels/1/messages", Some(&alice), Some(body)).await;
+    assert_eq!(sent.0, StatusCode::OK);
+    for (kind, one) in [("stickers", &used), ("stickers", &unused), ("emojis", &emoji)] {
+        let path = format!("/api/{kind}/{}", one["id"]);
+        assert_eq!(call(&app, "DELETE", &path, Some(&alice), None).await.0, StatusCode::OK);
+    }
+    let left = || async {
+        sqlx::query_scalar::<_, String>("SELECT id FROM media")
+            .fetch_all(&chat.db)
+            .await
+            .unwrap()
+    };
+    let day = 24 * 60 * 60 * 1000;
+    retention::purge(&chat, db::now_ms() + day / 2).await.unwrap();
+    assert_eq!(left().await.len(), 3);
+    retention::purge(&chat, db::now_ms() + 2 * day).await.unwrap();
+    assert_eq!(left().await, [used["mediaId"].as_str().unwrap()]);
+}
+
+#[test]
+fn file_names_cannot_hide_what_they_are() {
+    assert_eq!(media::clean_file_name(Some("photo\u{202e}gnp.exe")), "photognp.exe");
+}

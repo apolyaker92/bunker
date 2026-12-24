@@ -73,7 +73,7 @@ pub async fn guest(args: &[String], how: &[String]) {
     let pass = s.clone().pass(room).await.expect("get a pass");
     let feed = Arc::<Feed>::default();
     feed.watch(true);
-    let (call, mut events) = voice::join(pass.url, pass.token, Audio::Silent, feed.clone());
+    let (call, mut events) = voice::join(pass.url, pass.token, Audio::Silent, true, feed.clone());
     line.voice(Some(room), false, false);
     if how.iter().any(|a| a == "share") {
         call.send(Command::Share(Some(Pick::Test)));

@@ -106,6 +106,18 @@ pub(crate) fn too_fast() -> ApiError {
     ApiError(StatusCode::TOO_MANY_REQUESTS, "Slow down. Try again in a minute.")
 }
 
+/// Making and deleting stickers and emoji all day would fill the database, because pictures stay for a day.
+pub(crate) fn ensure_few_pictures(chat: &crate::chat::Chat, user_id: i64) -> Result<(), ApiError> {
+    if chat.allow(&format!("pictures:{user_id}"), 300, Duration::from_secs(24 * 60 * 60)) {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "You have made a lot of pictures today. Go on tomorrow.",
+        ))
+    }
+}
+
 pub(crate) async fn store(
     db: &SqlitePool,
     kind: &str,
@@ -149,7 +161,9 @@ pub(crate) fn clean_file_name(raw: Option<&str>) -> String {
     let last = raw.unwrap_or("").rsplit(['/', '\\']).next().unwrap_or("");
     let name: String = last
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | ':' | '|' | '?' | '*'))
+        .filter(|c| {
+            !c.is_control() && !crate::accounts::turns_text(*c) && !matches!(c, '"' | '<' | '>' | ':' | '|' | '?' | '*')
+        })
         .take(120)
         .collect();
     let name = name.trim().trim_matches('.').trim();

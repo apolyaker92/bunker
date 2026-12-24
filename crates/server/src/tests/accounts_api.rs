@@ -497,3 +497,30 @@ async fn guesses_sent_all_at_once_are_counted_too() {
     assert_eq!(all.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count(), 8);
     assert_eq!(all.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 12);
 }
+
+#[tokio::test]
+async fn a_stranger_cannot_lock_someone_out() {
+    let app = chat_app().await;
+    register(&app, "alice").await;
+    let try_from = |address: &'static str, password: &'static str| {
+        let app = app.clone();
+        async move {
+            let from: std::net::SocketAddr = address.parse().unwrap();
+            let body = serde_json::json!({ "username": "alice", "password": password }).to_string();
+            let request = axum::http::Request::post("/api/auth/login")
+                .header("content-type", "application/json")
+                .extension(axum::extract::ConnectInfo(from))
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            tower::ServiceExt::oneshot(app, request).await.unwrap().status()
+        }
+    };
+    for _ in 0..8 {
+        assert_eq!(try_from("192.0.2.1:1", "wrong wrong").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        try_from("192.0.2.1:1", "correct horse battery").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(try_from("192.0.2.2:1", "correct horse").await, StatusCode::OK);
+}

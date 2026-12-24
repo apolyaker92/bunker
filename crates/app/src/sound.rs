@@ -18,7 +18,7 @@ use livekit::webrtc::native::apm::AudioProcessingModule;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 pub const RATE: u32 = 48_000;
@@ -78,6 +78,14 @@ struct Shared {
     stop: AtomicBool,
     muted: Arc<AtomicBool>,
     plain: AtomicBool,
+    /// The ids of the microphone and the speakers in use.
+    open: Mutex<[Option<String>; 2]>,
+}
+
+impl Shared {
+    fn open(&self) -> MutexGuard<'_, [Option<String>; 2]> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Drop for Sound {
@@ -92,11 +100,17 @@ impl Drop for Sound {
 }
 
 impl Sound {
-    pub fn open(mic: NativeAudioSource, muted: Arc<AtomicBool>, tell: impl Fn(&'static str) + Send + 'static) -> Self {
+    pub fn open(
+        mic: NativeAudioSource,
+        muted: Arc<AtomicBool>,
+        filter: bool,
+        tell: impl Fn(&'static str) + Send + 'static,
+    ) -> Self {
         let s = Self {
             others: Arc::default(),
             shared: Arc::new(Shared {
                 muted,
+                plain: AtomicBool::new(!filter),
                 ..Default::default()
             }),
         };
@@ -112,69 +126,148 @@ impl Sound {
     }
 }
 
+const MIC: usize = 0;
+const SPEAKERS: usize = 1;
+
 enum News {
     Heard(Vec<f32>),
     Played(Vec<f32>),
-    Lost,
+    /// Which side stopped working, and which of its streams that was.
+    Lost(usize, u32),
+    /// The devices to use, where that may have changed.
+    Found(Found),
 }
 
-type Open = Option<(DeviceId, Stream)>;
-
-fn run(others: &Arc<Others>, shared: &Shared, mic: &NativeAudioSource, tell: impl Fn(&'static str)) {
-    hurry();
-    let (out, news) = channel();
-    let mut clean = Cleaner::new();
+/// Looks for devices, on a thread of its own because sound can't wait for that.
+fn look(shared: &Shared, out: &Sender<News>) {
     let host = cpal::default_host();
-    let id = |d: Option<cpal::Device>| d.and_then(|d| d.id().ok());
-    let (mut ear, mut mouth): (Open, Open) = (None, None);
-    let (mut looked, mut lost, mut first): (Option<Instant>, bool, bool) = (None, false, true);
-    let mut choices = CHOICES.load(Relaxed);
+    let (mut looked, mut choices): (Option<Instant>, u32) = (None, 0);
     while !shared.stop.load(Relaxed) {
+        let now = CHOICES.load(Relaxed);
         // People plug in headphones. Unless they chose something, whatever the system uses is what we use.
-        if choices != CHOICES.load(Relaxed) {
-            (choices, looked) = (CHOICES.load(Relaxed), None);
-        }
-        if lost || looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-            looked = Some(Instant::now());
+        if now != choices || looked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            (looked, choices) = (Some(Instant::now()), now);
             let (mic, speakers) = chosen();
+            let open = shared.open().clone();
             // Looking for a chosen one takes a while, so not when it is open
-            let open =
-                |o: &Open, id: &Option<String>| !lost && id.is_some() && o.as_ref().map(|o| o.0.to_string()) == *id;
-            let new_ear = if open(&ear, &mic) {
-                None
-            } else {
-                Some(device(&host, &mic, Host::default_input_device))
-            };
-            let new_mouth = if open(&mouth, &speakers) {
-                None
-            } else {
-                Some(device(&host, &speakers, Host::default_output_device))
-            };
-            if let Some(new_ear) = new_ear
-                && (lost || ear.as_ref().map(|e| &e.0) != id(new_ear.clone()).as_ref())
-            {
-                drop(ear.take());
-                ear = new_ear.and_then(|d| Some((d.id().ok()?, listen(&d, &out)?)));
-            }
-            if let Some(new_mouth) = new_mouth
-                && (lost || mouth.as_ref().map(|m| &m.0) != id(new_mouth.clone()).as_ref())
-            {
-                drop(mouth.take());
-                mouth = new_mouth.and_then(|d| Some((d.id().ok()?, speak(&d, others, &out)?)));
-            }
-            lost = false;
-            if std::mem::take(&mut first) {
-                match (&ear, &mouth) {
-                    (None, None) => tell("No microphone or speakers were found."),
-                    (None, _) => tell("No microphone was found. You can still listen."),
-                    (_, None) => tell("No speakers were found. The others can still hear you."),
-                    _ => {}
-                }
+            let new = |side: usize, id: &Option<String>| id.is_none() || open[side] != *id;
+            let found = [
+                new(MIC, &mic).then(|| device(&host, &mic, Host::default_input_device)),
+                new(SPEAKERS, &speakers).then(|| device(&host, &speakers, Host::default_output_device)),
+            ];
+            if out.send(News::Found(found)).is_err() {
+                return;
             }
         }
-        lost |= step(&news, &mut clean, shared, mic, &tell);
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// The microphone or the speakers of a call.
+struct Side<S> {
+    open: Option<(DeviceId, S, Instant)>,
+    /// Counts streams, so that late news of an old one is ignored.
+    turn: u32,
+    fails: u32,
+    /// What did not work, and when to try that again.
+    again: Option<(Option<DeviceId>, Instant)>,
+    told: bool,
+}
+
+impl<S> Default for Side<S> {
+    fn default() -> Self {
+        Self {
+            open: None,
+            turn: 0,
+            fails: 0,
+            again: None,
+            told: false,
+        }
+    }
+}
+
+impl<S> Side<S> {
+    /// Uses this device from now on, if it is another one than before.
+    fn take<D>(&mut self, id: Option<DeviceId>, d: Option<D>, now: Instant, start: impl FnOnce(&D, u32) -> Option<S>) {
+        if self.lasted(now) {
+            (self.fails, self.told) = (0, false);
+        }
+        if id.is_some() && self.open.as_ref().map(|o| &o.0) == id.as_ref() {
+            return;
+        }
+        let waits = |(tried, until): &(_, Instant)| *tried == id && now < *until;
+        if self.open.is_none() && self.again.as_ref().is_some_and(waits) {
+            return;
+        }
+        self.open = None;
+        self.turn += 1;
+        let new = d.and_then(|d| start(&d, self.turn));
+        match id.clone().zip(new) {
+            Some((id, new)) => self.open = Some((id, new, now)),
+            None => self.failed(id, now),
+        }
+    }
+    fn lost(&mut self, turn: u32, now: Instant) {
+        if turn != self.turn {
+            return;
+        }
+        if self.lasted(now) {
+            (self.fails, self.told, self.open) = (0, false, None);
+        } else if let Some((id, ..)) = self.open.take() {
+            self.failed(Some(id), now);
+        }
+    }
+    fn lasted(&self, now: Instant) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|o| now.duration_since(o.2) > Duration::from_secs(10))
+    }
+    fn failed(&mut self, id: Option<DeviceId>, now: Instant) {
+        self.fails += 1;
+        self.again = Some((id, now + Duration::from_secs((1 << self.fails.min(5)).min(30))));
+    }
+    /// Whether it is time to say that it doesn't work.
+    fn silent(&mut self) -> bool {
+        let bad = self.open.is_none() || self.fails > 2;
+        bad && !std::mem::replace(&mut self.told, bad)
+    }
+}
+
+fn run(others: &Arc<Others>, shared: &Arc<Shared>, mic: &NativeAudioSource, tell: impl Fn(&'static str)) {
+    hurry();
+    let (out, news) = channel();
+    let (looking, found) = (shared.clone(), out.clone());
+    let _ = std::thread::Builder::new()
+        .name("devices".into())
+        .spawn(move || look(&looking, &found));
+    let mut clean = Cleaner::new();
+    let (mut ear, mut mouth) = (Side::default(), Side::default());
+    while !shared.stop.load(Relaxed) {
+        let (lost, found) = step(&news, &mut clean, shared, mic, &tell);
+        let now = Instant::now();
+        for (side, turn) in lost {
+            if side == MIC { &mut ear } else { &mut mouth }.lost(turn, now);
+        }
+        if let Some([new_ear, new_mouth]) = found {
+            let id = |d: &Option<cpal::Device>| d.as_ref().and_then(|d| d.id().ok());
+            if let Some(d) = new_ear {
+                ear.take(id(&d), d, now, |d, turn| listen(d, &out, turn));
+            }
+            if let Some(d) = new_mouth {
+                mouth.take(id(&d), d, now, |d, turn| speak(d, others, &out, turn));
+            }
+            match (ear.silent(), mouth.silent()) {
+                (true, true) => tell("No microphone or speakers work right now."),
+                (true, _) => tell("No microphone works right now. You can still listen."),
+                (_, true) => tell("No speakers work right now. The others can still hear you."),
+                _ => {}
+            }
+        }
+        *shared.open() = [&ear, &mouth].map(|s| s.open.as_ref().map(|o| o.0.to_string()));
+    }
+}
+
+type Found = [Option<Option<cpal::Device>>; 2];
 
 fn step(
     news: &Receiver<News>,
@@ -182,17 +275,18 @@ fn step(
     shared: &Shared,
     mic: &NativeAudioSource,
     tell: impl Fn(&'static str),
-) -> bool {
+) -> (Vec<(usize, u32)>, Option<Found>) {
     let first = match news.recv_timeout(Duration::from_millis(200)) {
         Ok(n) => n,
-        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return false,
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return (vec![], None),
     };
-    let (mut heard, mut lost) = (vec![], false);
+    let (mut heard, mut lost, mut found) = (vec![], vec![], None);
     for n in std::iter::once(first).chain(news.try_iter()) {
         match n {
             News::Played(s) => clean.plays(&s),
             News::Heard(s) => heard.extend(s),
-            News::Lost => lost = true,
+            News::Lost(side, turn) => lost.push((side, turn)),
+            News::Found(new) => found = Some(new),
         }
     }
     let said = clean.hears(
@@ -213,23 +307,23 @@ fn step(
     if let Err(why) = said {
         tell(why);
     }
-    lost
+    (lost, found)
 }
 
-fn listen(d: &cpal::Device, out: &Sender<News>) -> Option<Stream> {
+fn listen(d: &cpal::Device, out: &Sender<News>, turn: u32) -> Option<Stream> {
     let c = d.default_input_config().ok()?;
     let stream = match c.sample_format() {
-        SampleFormat::F32 => listen_as::<f32>(d, c.into(), out),
-        SampleFormat::I16 => listen_as::<i16>(d, c.into(), out),
-        SampleFormat::I24 => listen_as::<cpal::I24>(d, c.into(), out),
-        SampleFormat::I32 => listen_as::<i32>(d, c.into(), out),
+        SampleFormat::F32 => listen_as::<f32>(d, c.into(), out, turn),
+        SampleFormat::I16 => listen_as::<i16>(d, c.into(), out, turn),
+        SampleFormat::I24 => listen_as::<cpal::I24>(d, c.into(), out, turn),
+        SampleFormat::I32 => listen_as::<i32>(d, c.into(), out, turn),
         _ => None,
     }?;
     stream.play().ok()?;
     Some(stream)
 }
 
-fn listen_as<T: SizedSample>(d: &cpal::Device, c: StreamConfig, out: &Sender<News>) -> Option<Stream>
+fn listen_as<T: SizedSample>(d: &cpal::Device, c: StreamConfig, out: &Sender<News>, turn: u32) -> Option<Stream>
 where
     f32: FromSample<T>,
 {
@@ -242,10 +336,11 @@ where
             .collect();
         let _ = news.send(News::Heard(rate.next(&one)));
     };
-    d.build_input_stream(c, hear, move |e| trouble(&e, &lost), None).ok()
+    d.build_input_stream(c, hear, move |e| trouble(&e, &lost, MIC, turn), None)
+        .ok()
 }
 
-fn speak(d: &cpal::Device, others: &Arc<Others>, out: &Sender<News>) -> Option<Stream> {
+fn speak(d: &cpal::Device, others: &Arc<Others>, out: &Sender<News>, turn: u32) -> Option<Stream> {
     let stream = |c: StreamConfig| {
         let (others, news, lost) = (others.clone(), out.clone(), out.clone());
         let n = usize::from(c.channels).max(1);
@@ -275,7 +370,8 @@ fn speak(d: &cpal::Device, others: &Arc<Others>, out: &Sender<News>) -> Option<S
                 }
             }
         };
-        d.build_output_stream(c, play, move |e| trouble(&e, &lost), None).ok()
+        d.build_output_stream(c, play, move |e| trouble(&e, &lost, SPEAKERS, turn), None)
+            .ok()
     };
     // Windows takes this from everyone. Elsewhere it may have to be what the device wants.
     let ours = StreamConfig {
@@ -288,10 +384,11 @@ fn speak(d: &cpal::Device, others: &Arc<Others>, out: &Sender<News>) -> Option<S
     Some(s)
 }
 
-fn trouble(e: &cpal::Error, out: &Sender<News>) {
-    use cpal::ErrorKind::{DeviceChanged, DeviceNotAvailable, StreamInvalidated};
-    if matches!(e.kind(), DeviceChanged | DeviceNotAvailable | StreamInvalidated) {
-        let _ = out.send(News::Lost);
+fn trouble(e: &cpal::Error, out: &Sender<News>, side: usize, turn: u32) {
+    use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+    // It goes on after these. After a change of device we find the new one ourselves.
+    if !matches!(e.kind(), DeviceChanged | RealtimeDenied | Xrun) {
+        let _ = out.send(News::Lost(side, turn));
     }
 }
 

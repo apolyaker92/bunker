@@ -105,7 +105,7 @@ pub fn play_out(all: &Arc<Others>, mut more: impl FnMut()) {
     // Nobody looks for an echo here
     let (out, _) = channel();
     let Some(_open) =
-        device(&cpal::default_host(), &chosen().1, Host::default_output_device).and_then(|d| speak(&d, all, &out))
+        device(&cpal::default_host(), &chosen().1, Host::default_output_device).and_then(|d| speak(&d, all, &out, 0))
     else {
         return;
     };
