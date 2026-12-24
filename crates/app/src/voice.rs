@@ -321,8 +321,24 @@ impl Drop for Stop {
 
 async fn watch(track: RtcVideoTrack, feed: Arc<Feed>) {
     let mut frames = NativeVideoStream::new(track);
-    while let Some(f) = frames.next().await {
-        feed.put(&*f.buffer);
+    // The newest one nobody has looked at
+    let mut waiting = None;
+    loop {
+        tokio::select! {
+            f = frames.next() => match f {
+                Some(f) if feed.watched() => {
+                    waiting = None;
+                    feed.put(&*f.buffer);
+                }
+                Some(f) => waiting = Some(f.buffer),
+                None => break,
+            },
+            () = feed.back.notified() => {
+                if let Some(b) = waiting.take() {
+                    feed.put(&*b);
+                }
+            }
+        }
     }
 }
 
@@ -519,6 +535,7 @@ mod tests {
     impl Guest {
         fn new(room: &str, name: &str) -> Self {
             let feed = Arc::<Feed>::default();
+            feed.watch(true);
             let (call, events) = join(URL.into(), pass(room, name), Audio::Silent, feed.clone());
             Self { call: Some(call), events, feed }
         }
@@ -568,6 +585,16 @@ mod tests {
         // The paper between the dots is bone: red, green, blue, in that order
         let bone = p.px.chunks_exact(4).filter(|c| c[0].abs_diff(0xec) < 12 && c[1].abs_diff(0xeb) < 12 && c[2].abs_diff(0xe6) < 12).count();
         assert!(bone > 1920 * 1080 / 5, "only {bone} bone pixels");
+
+        // Nothing is unpacked while nobody looks
+        ben.feed.watch(false);
+        std::thread::sleep(Duration::from_millis(100));
+        let before = ben.feed.arrived.load(Relaxed);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(ben.feed.arrived.load(Relaxed), before);
+        ben.feed.watch(true);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(ben.feed.arrived.load(Relaxed) > before + 5);
 
         ben.send(Command::Share(Some(Pick::Test)));
         ann.wait("Ann is shown Ben's screen instead of her own", |e| matches!(e, Event::Showing(Some(p)) if p.name == "Ben" && !p.me));

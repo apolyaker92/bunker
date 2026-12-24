@@ -54,7 +54,6 @@ pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
     let unused = sqlx::query(
         "SELECT id, on_disk FROM media WHERE kind = 'attachment' AND created_at < ? \
          AND NOT EXISTS (SELECT 1 FROM messages WHERE attachment_id = media.id) \
-         AND NOT EXISTS (SELECT 1 FROM gif_favorites WHERE media_id = media.id) \
          AND NOT EXISTS (SELECT 1 FROM reactions WHERE emoji = 'gif:' || media.id)",
     )
     .bind(now - DAY_MS)

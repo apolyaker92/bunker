@@ -7,7 +7,7 @@ rust-version = "1.92"
 publish = false
 
 [dependencies]
-cpal = "0.18"
+cpal = { version = "0.18", features = ["realtime"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iced = { version = "0.14", features = ["canvas", "advanced", "tokio", "image"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

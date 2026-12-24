@@ -157,7 +157,7 @@ async fn statuses_timeouts_and_the_admin_log() {
     };
     assert_eq!(put_status(bob.clone(), "dnd").await, StatusCode::OK);
     let event: serde_json::Value =
-        serde_json::from_str(events.try_recv().unwrap().as_str()).unwrap();
+        serde_json::from_str(events.try_recv().unwrap().text.as_str()).unwrap();
     assert_eq!(event["type"], "status");
     assert_eq!(event["status"], "dnd");
     assert_eq!(

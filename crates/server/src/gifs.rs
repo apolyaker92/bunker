@@ -149,25 +149,14 @@ pub async fn shared(
     Query(query): Query<SharedQuery>,
 ) -> ApiResult<Value> {
     let chat = chat(&state);
-    // GIFs sent in chat and GIFs someone favorited, newest first; the cursor is a
-    // time. A GIF that is both appears once.
     let rows = sqlx::query(
-        "SELECT media_id, size, by_name, MAX(ts) AS ts, MAX(fav) AS fav FROM ( \
-           SELECT a.id AS media_id, a.size AS size, u.display_name AS by_name, \
-                  MAX(m.created_at) AS ts, 0 AS fav \
-           FROM messages m \
-           JOIN media a ON a.id = m.attachment_id \
-           JOIN users u ON u.id = m.user_id \
-           JOIN channels c ON c.id = m.channel_id \
-           WHERE a.mime = 'image/gif' AND m.deleted_at IS NULL \
-             AND c.private = 0 AND c.dm = 0 \
-           GROUP BY a.id \
-           UNION ALL \
-           SELECT a.id, a.size, u.display_name, f.created_at, 1 \
-           FROM gif_favorites f \
-           JOIN media a ON a.id = f.media_id \
-           JOIN users u ON u.id = f.user_id \
-         ) GROUP BY media_id HAVING MAX(ts) < ? ORDER BY ts DESC LIMIT ?",
+        "SELECT a.id AS media_id, a.size AS size, u.display_name AS by_name, MAX(m.created_at) AS ts \
+         FROM messages m \
+         JOIN media a ON a.id = m.attachment_id \
+         JOIN users u ON u.id = m.user_id \
+         JOIN channels c ON c.id = m.channel_id \
+         WHERE a.mime = 'image/gif' AND m.deleted_at IS NULL AND c.private = 0 AND c.dm = 0 \
+         GROUP BY a.id HAVING ts < ? ORDER BY ts DESC LIMIT ?",
     )
     .bind(query.before.unwrap_or(i64::MAX))
     .bind(RESULTS as i64)
@@ -182,7 +171,6 @@ pub async fn shared(
                 "size": row.get::<i64, _>("size"),
                 "by": row.get::<String, _>("by_name"),
                 "at": row.get::<i64, _>("ts"),
-                "favorite": row.get::<i64, _>("fav") != 0,
             })
         })
         .collect();
@@ -190,135 +178,6 @@ pub async fn shared(
         .then(|| gifs.last().and_then(|g| g["at"].as_i64()))
         .flatten();
     Ok(Json(json!({ "gifs": gifs, "next": next })))
-}
-
-/// `GET /api/gifs/favorites`: the GIFs members starred, newest star first (the
-/// Server favorites tab of the GIF browser).
-pub async fn favorites(
-    State(state): State<Arc<AppState>>,
-    _user: AuthUser,
-    Query(query): Query<SharedQuery>,
-) -> ApiResult<Value> {
-    let chat = chat(&state);
-    let rows = sqlx::query(
-        "SELECT a.id AS media_id, a.size AS size, u.display_name AS by_name, f.created_at AS ts \
-         FROM gif_favorites f \
-         JOIN media a ON a.id = f.media_id \
-         JOIN users u ON u.id = f.user_id \
-         WHERE f.created_at < ? \
-         ORDER BY f.created_at DESC LIMIT ?",
-    )
-    .bind(query.before.unwrap_or(i64::MAX))
-    .bind(RESULTS as i64)
-    .fetch_all(&chat.db)
-    .await
-    .map_err(internal)?;
-    let gifs: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            json!({
-                "mediaId": row.get::<String, _>("media_id"),
-                "size": row.get::<i64, _>("size"),
-                "by": row.get::<String, _>("by_name"),
-                "at": row.get::<i64, _>("ts"),
-                "favorite": true,
-            })
-        })
-        .collect();
-    let next = (gifs.len() == RESULTS)
-        .then(|| gifs.last().and_then(|g| g["at"].as_i64()))
-        .flatten();
-    Ok(Json(json!({ "gifs": gifs, "next": next })))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FavoriteRequest {
-    media_id: String,
-}
-
-/// `POST /api/gifs/favorites`: adds a GIF to everyone's "Shared here" list. It must
-/// be one you uploaded or one that everyone can see already, so nobody can publish
-/// a GIF from a private chat.
-pub async fn add_favorite(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Json(request): Json<FavoriteRequest>,
-) -> ApiResult<Value> {
-    crate::moderation::ensure_active(&user)?;
-    let chat = chat(&state);
-    let row =
-        sqlx::query("SELECT kind, mime, created_by FROM media WHERE id = ?")
-            .bind(&request.media_id)
-            .fetch_optional(&chat.db)
-            .await
-            .map_err(internal)?;
-    let Some(row) = row.filter(|row| {
-        row.get::<String, _>("kind") == "attachment"
-            && row.get::<Option<String>, _>("mime").as_deref() == Some("image/gif")
-    }) else {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "Only GIFs can be favorited.",
-        ));
-    };
-    let mut allowed = row.get::<i64, _>("created_by") == user.id;
-    if !allowed {
-        allowed = sqlx::query(
-            "SELECT 1 FROM messages m JOIN channels c ON c.id = m.channel_id \
-             WHERE m.attachment_id = ?1 AND m.deleted_at IS NULL AND c.private = 0 AND c.dm = 0 \
-             UNION SELECT 1 FROM gif_favorites WHERE media_id = ?1 LIMIT 1",
-        )
-        .bind(&request.media_id)
-        .fetch_optional(&chat.db)
-        .await
-        .map_err(internal)?
-        .is_some();
-    }
-    if !allowed {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "No such GIF."));
-    }
-    sqlx::query(
-        "INSERT OR IGNORE INTO gif_favorites (media_id, user_id, created_at) VALUES (?, ?, ?)",
-    )
-    .bind(&request.media_id)
-    .bind(user.id)
-    .bind(crate::db::now_ms())
-    .execute(&chat.db)
-    .await
-    .map_err(internal)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-/// `DELETE /api/gifs/favorites/{id}`: takes a GIF off the favorites (the person
-/// who favorited it, or an admin).
-pub async fn remove_favorite(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    axum::extract::Path(media_id): axum::extract::Path<String>,
-) -> ApiResult<Value> {
-    let chat = chat(&state);
-    let row = sqlx::query("SELECT user_id FROM gif_favorites WHERE media_id = ?")
-        .bind(&media_id)
-        .fetch_optional(&chat.db)
-        .await
-        .map_err(internal)?
-        .ok_or(ApiError(
-            StatusCode::NOT_FOUND,
-            "That GIF is not a favorite.",
-        ))?;
-    if row.get::<i64, _>("user_id") != user.id && user.role != "admin" {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "Only the person who favorited it, or an admin, can remove it.",
-        ));
-    }
-    sqlx::query("DELETE FROM gif_favorites WHERE media_id = ?")
-        .bind(&media_id)
-        .execute(&chat.db)
-        .await
-        .map_err(internal)?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]

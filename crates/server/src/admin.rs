@@ -461,7 +461,6 @@ mod delete_channel_tests {
             Some(crate::chat::VoiceState {
                 channel_id: channel,
                 muted: false,
-                deafened: false,
                 sharing: false,
             }),
         );
@@ -480,7 +479,7 @@ mod delete_channel_tests {
         assert!(chat.hub.voice_of(2).is_none());
         let mut kicked = false;
         while let Ok(event) = events.try_recv() {
-            let event: serde_json::Value = serde_json::from_str(event.as_str()).unwrap();
+            let event = &event.event;
             if event["type"] == "voice_admin" {
                 assert_eq!(event["action"], "kick");
                 assert_eq!(event["userId"], 2);

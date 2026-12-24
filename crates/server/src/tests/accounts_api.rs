@@ -427,15 +427,7 @@ async fn changing_your_password_needs_the_old_one_and_signs_out_other_devices() 
 async fn one_time_invites_work_once_and_are_not_used_up_by_a_bad_signup() {
     let pool = db::open_memory().await.unwrap();
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
-    let added = accounts::import_invites(
-        &chat,
-        &format!(
-            "{}\nnot a hash\n",
-            accounts::invite_hash("ABCD-EFGH-IJKL-MNOP")
-        ),
-    )
-    .await;
-    assert_eq!(added, 1);
+    sqlx::query("INSERT INTO invites (code_hash, created_at) VALUES (?, 0)").bind(accounts::invite_hash("ABCD-EFGH-IJKL-MNOP")).execute(&chat.db).await.unwrap();
     let app = router(Arc::new(AppState {
         chat,
     }));

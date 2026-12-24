@@ -54,7 +54,7 @@ async fn text_channels_and_strangers_get_no_pass() {
     // Ringing works for the other person only, and only from inside the call
     let ring = |target: i64| json!({ "channelId": dm, "userId": target });
     assert_eq!(call(&app, "POST", "/api/voice/ring", Some(&bob), Some(ring(eve_id))).await.0, StatusCode::BAD_REQUEST);
-    chat.hub.set_voice(bob_id, Some(chat::VoiceState { channel_id: dm, muted: false, deafened: false, sharing: false }));
+    chat.hub.set_voice(bob_id, Some(chat::VoiceState { channel_id: dm, muted: false, sharing: false }));
     assert_eq!(call(&app, "POST", "/api/voice/ring", Some(&bob), Some(ring(eve_id))).await.0, StatusCode::OK);
     assert_eq!(call(&app, "POST", "/api/voice/ring", Some(&bob), Some(ring(1))).await.0, StatusCode::NOT_FOUND);
 }
@@ -76,7 +76,7 @@ async fn nobody_can_ring_without_end() {
     let (ann, ann_id) = register(&app, "ann").await;
     let (_, ben_id) = register(&app, "ben").await;
     let room = channel(&app, &ann, "voice").await;
-    chat.hub.set_voice(ann_id, Some(chat::VoiceState { channel_id: room, muted: false, deafened: false, sharing: false }));
+    chat.hub.set_voice(ann_id, Some(chat::VoiceState { channel_id: room, muted: false, sharing: false }));
     let mut all = vec![];
     for _ in 0..4 {
         all.push(call(&app, "POST", "/api/voice/ring", Some(&ann), Some(json!({ "channelId": room, "userId": ben_id }))).await.0);
@@ -142,7 +142,7 @@ async fn people_who_may_not_be_in_a_call_are_taken_out_of_it() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     until(who(&[a.clone(), b1, b2, e.clone()])).await;
 
-    chat.hub.set_voice(bob, Some(chat::VoiceState { channel_id: room, muted: false, deafened: false, sharing: false }));
+    chat.hub.set_voice(bob, Some(chat::VoiceState { channel_id: room, muted: false, sharing: false }));
     let kick = json!({ "action": "kick", "userId": bob });
     assert_eq!(call(&app, "POST", "/api/voice/admin", Some(&alice), Some(kick)).await.0, StatusCode::OK);
     until(who(&[a.clone(), e])).await;

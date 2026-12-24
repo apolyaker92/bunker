@@ -129,7 +129,6 @@ fn build_router(state: Arc<AppState>, config: RouterConfig) -> Router {
             get(emojis::list).post(emojis::create).layer(DefaultBodyLimit::max(emojis::MAX_BYTES + 4096)),
         )
         .route("/api/emojis/{id}", delete(emojis::remove))
-        .route("/api/stickers/{id}/favorite", put(media::favorite_sticker))
         .route("/api/messages/{id}/reaction", put(media::react))
         .route("/api/messages/{id}/vote", put(polls::vote))
         .route("/api/messages/{id}/pin", post(pins::pin))
@@ -139,11 +138,6 @@ fn build_router(state: Arc<AppState>, config: RouterConfig) -> Router {
         .route("/api/uploads/resume", post(burst::resume))
         .route("/api/uploads/pause", post(burst::pause))
         .route("/api/gifs/shared", get(gifs::shared))
-        .route(
-            "/api/gifs/favorites",
-            get(gifs::favorites).post(gifs::add_favorite),
-        )
-        .route("/api/gifs/favorites/{id}", delete(gifs::remove_favorite))
         .route("/api/gifs/search", get(gifs::search))
         .route(
             "/api/channels/{id}",
@@ -151,7 +145,6 @@ fn build_router(state: Arc<AppState>, config: RouterConfig) -> Router {
         )
         .route("/api/servers", get(servers::list).post(servers::create))
         .route("/api/servers/{id}/channels", post(servers::create_channel))
-        .route("/api/servers/{id}/icon", put(servers::set_icon))
         .route("/api/servers/{id}/members", post(servers::add_members))
         .route("/api/servers/{id}/members/{userId}", delete(servers::remove_member))
         .route("/api/servers/{id}", delete(servers::delete))
@@ -168,7 +161,6 @@ fn build_router(state: Arc<AppState>, config: RouterConfig) -> Router {
             "/api/messages/{id}",
             delete(chat::delete_message).patch(chat::edit_message),
         )
-        .route("/api/channels/{id}/reads", get(chat::reads))
         .route("/api/dms", post(access::open_dm))
         .route(
             "/api/channels/{id}/access",
@@ -216,9 +208,6 @@ async fn open_chat() -> Result<chat::Chat, Box<dyn std::error::Error>> {
         .with_media_dir(dir.join("media"))
         .with_owners(owners.split(|c: char| c == ',' || c.is_whitespace()).map(str::to_owned).collect());
     moderation::apply_owners(&chat).await;
-    if let Ok(text) = std::fs::read_to_string(dir.join("invites.txt")) {
-        println!("{} new invite codes from invites.txt", accounts::import_invites(&chat, &text).await);
-    }
     chat.data_dir = Some(dir);
     Ok(chat)
 }

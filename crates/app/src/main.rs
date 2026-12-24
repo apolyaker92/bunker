@@ -17,6 +17,7 @@ mod keep;
 mod mention;
 mod net;
 mod options;
+mod moving;
 mod prefs;
 mod sound;
 mod video;
@@ -27,6 +28,7 @@ use chrono::{DateTime, Local, NaiveDate};
 use iced::widget::text::Shaping;
 use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container, hover, image, operation, row, scrollable, space, stack, text, text_editor, text_input, tooltip};
 use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, event, keyboard, task, window};
+use moving::Moving;
 use net::{Answer, Attached, Channel, Emoji, Fail, Gif, Gifs, Group, Line, Live, Msg, Page, Pass, Post, Session, Step, User};
 use keep::{Keep, Key};
 use options::Set;
@@ -137,8 +139,6 @@ struct Home {
     moved: u32,
     /// Pictures by their address on the server. `None` while one is on its way, or could not be had.
     pictures: HashMap<String, Option<Picture>>,
-    /// Something on screen moves.
-    moving: bool,
     emojis: Vec<Emoji>,
     panel: Option<Panel>,
     /// The box above our own name, for changing our picture.
@@ -226,6 +226,21 @@ struct Log {
     /// Nothing was missed since it was loaded.
     fresh: bool,
     loading: bool,
+    /// Older ones were asked for, and are being looked at.
+    back: bool,
+}
+
+/// How many messages of a channel stay when it is left. Every one costs time whenever anything changes.
+const KEPT: usize = 200;
+
+impl Log {
+    /// Lets go of the oldest. They can be fetched again.
+    fn trim(&mut self) {
+        while self.msgs.len() > KEPT {
+            self.msgs.pop_first();
+            self.more = true;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -243,11 +258,12 @@ impl Picture {
     fn still(&self) -> image::Handle {
         self.frames[0].0.clone()
     }
-    /// What it shows this long after the app started.
-    fn at(&self, t: Duration) -> image::Handle {
+    /// What it shows this long after the app started, and for how much longer.
+    fn frame(&self, t: Duration) -> (image::Handle, Duration) {
         let all = self.frames.last().map_or(1, |f| f.1.max(1));
         let t = (t.as_millis() % u128::from(all)) as u32;
-        self.frames.iter().find(|f| t < f.1).unwrap_or(&self.frames[0]).0.clone()
+        let (shown, until) = self.frames.iter().find(|f| t < f.1).unwrap_or(&self.frames[0]);
+        (shown.clone(), Duration::from_millis(until.saturating_sub(t).into()))
     }
     fn bytes(&self) -> usize {
         self.frames.len() * (self.w * self.h) as usize * 4
@@ -611,7 +627,6 @@ impl App {
                     moves: BTreeMap::new(),
                     moved: 0,
                     pictures: HashMap::new(),
-                    moving: false,
                     emojis: vec![],
                     panel: None,
                     own: None,
@@ -692,6 +707,10 @@ impl App {
             Message::History(id, before, Ok(page)) => {
                 let log = h.logs.entry(id).or_default();
                 log.loading = false;
+                // Some may have been let go of meanwhile, and then this page no longer fits
+                if before.is_some_and(|before| log.msgs.keys().next().is_none_or(|first| *first > before)) {
+                    return Task::none();
+                }
                 log.more = page.has_more;
                 if before.is_none() {
                     // Keep only what arrived while the page was on its way
@@ -738,7 +757,6 @@ impl App {
                     }
                 }
                 h.pictures.insert(path, p);
-                h.moving = h.moves();
             }
             Message::Emojis(Ok(all)) => {
                 h.emojis = all;
@@ -889,7 +907,10 @@ impl App {
                 return Task::batch([snap, self.follow(id, Some("Sending a GIF".into()), 0, steps), operation::focus(WRITE)]);
             }
             Message::Open(id) => {
-                h.now = Some(id);
+                if let Some(left) = h.now.replace(id).filter(|left| *left != id).and_then(|left| h.logs.get_mut(&left)) {
+                    left.back = false;
+                    left.trim();
+                }
                 self.view = View::Chat;
                 return Task::batch([self.load(), self.seen(), self.pictures(), operation::snap_to(LOG, scrollable::RelativeOffset::START)]);
             }
@@ -900,7 +921,7 @@ impl App {
             Message::Older => {
                 let Some(id) = h.now else { return Task::none() };
                 let Some(log) = h.logs.get_mut(&id).filter(|l| !l.loading) else { return Task::none() };
-                log.loading = true;
+                (log.loading, log.back) = (true, true);
                 let first = log.msgs.keys().next().copied();
                 let s = h.s.clone();
                 return self.ask(s.history(id, first), move |a| Message::History(id, first, a));
@@ -1245,7 +1266,6 @@ impl App {
     fn pictures(&mut self) -> Task<Message> {
         let Some(h) = &mut self.home else { return Task::none() };
         let mut need = h.needed();
-        h.moving = h.moves();
         // Pictures take a lot of memory, so the ones from other channels go at some point
         if h.pictures.len() > 300 || h.pictures.values().flatten().map(Picture::bytes).sum::<usize>() > MEMORY / 2 {
             let need: HashSet<_> = need.iter().collect();
@@ -1538,14 +1558,8 @@ impl App {
             iced::Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
             _ => None,
         });
-        // Redraw every frame only while video is on screen
         let video = self.view == View::Call && self.call.as_ref().is_some_and(|c| c.showing.is_some());
-        let moving = self.focused && self.view == View::Chat && self.home.as_ref().is_some_and(|h| h.moving);
-        let redraw = match (video, moving) {
-            (true, _) => window::frames().map(|_| Message::Frame),
-            (_, true) => iced::time::every(Duration::from_millis(50)).map(|_| Message::Frame),
-            _ => Subscription::none(),
-        };
+        let redraw = if video { Subscription::run_with(video::Watched(self.feed.clone()), video::Watched::news).map(|()| Message::Frame) } else { Subscription::none() };
         // A little longer than the sound of it
         let rings = if self.rings() { iced::time::every(Duration::from_millis(2400)).map(|_| Message::Ringing) } else { Subscription::none() };
         Subscription::batch([keys, dropped, redraw, rings])
@@ -1691,7 +1705,7 @@ impl App {
         let Some(c) = h.now.and_then(|id| h.channel(id)) else { return fill(self.paper(), space()).into() };
         let rule = |w, h| container(space()).width(w).height(h).style(move |_| container::background(self.ink()));
         let mut list = column![].spacing(20).width(Fill).padding(iced::Padding { top: 24., right: 28., bottom: 22., left: 28. });
-        static EMPTY: Log = Log { msgs: BTreeMap::new(), more: false, fresh: false, loading: false };
+        static EMPTY: Log = Log { msgs: BTreeMap::new(), more: false, fresh: false, loading: false, back: false };
         let log = h.logs.get(&c.id).unwrap_or(&EMPTY);
         if log.more {
             list = list.push(plain(mono(if log.loading { "Loading" } else { "Show earlier messages" }, 14., self.faint())).padding(0).on_press(Message::Older));
@@ -1864,7 +1878,7 @@ impl App {
             Panel::Naming { shown, name, busy, .. } => {
                 let k = 48. / shown.w.max(shown.h);
                 let line = row![
-                    image(shown.at(self.started.elapsed())).width(shown.w * k).height(shown.h * k),
+                    self.moving(shown, k),
                     field("its_name", name, "emoji-name", Message::EmojiName).on_submit(Message::MakeEmoji).width(260),
                     cut_button(if *busy { "Adding" } else { "Add it" }, 110., ORANGE, Message::MakeEmoji),
                 ];
@@ -1881,7 +1895,7 @@ impl App {
                 let head = row![what, (g.can == Some(true)).then(|| mono("Powered by GIPHY", 14., STONE)), link("Close", Message::ClosePanel)];
                 let all = g.found.iter().map(|gif| {
                     let look: Element<'a, Message> = match h.pictures.get(&gif.preview()) {
-                        Some(Some(p)) => image(p.at(self.started.elapsed())).width(p.w * 90. / p.h).height(90).into(),
+                        Some(Some(p)) => self.moving(p, 90. / p.h),
                         _ => container(space()).width(120).height(90).style(|_| container::background(Color::from_rgb8(0x22, 0x21, 0x1e))).into(),
                     };
                     plain(look).padding(3).on_press(Message::SendGif(gif.clone())).into()
@@ -1899,12 +1913,16 @@ impl App {
         container(column![head, body].spacing(8)).max_height(300).padding(iced::Padding { top: 12., right: 28., bottom: 8., left: 28. }).into()
     }
 
+    fn moving<'a>(&self, picture: &'a Picture, k: f32) -> Element<'a, Message> {
+        Moving { picture, size: iced::Size::new(picture.w * k, picture.h * k), since: self.started, on: self.focused }.into()
+    }
+
     /// An emoji someone made, or its name until the picture is here.
     fn emoji<'a>(&'a self, h: &'a Home, e: &'a Emoji, size: f32) -> Element<'a, Message> {
         match h.pictures.get(&format!("media/{}", e.media_id)) {
             Some(Some(p)) => {
                 let k = size / p.w.max(p.h);
-                container(image(p.at(self.started.elapsed())).width(p.w * k).height(p.h * k)).center(size).into()
+                container(self.moving(p, k)).center(size).into()
             }
             _ => container(mono(&e.name, 10., STONE)).center(size).clip(true).into(),
         }
@@ -1990,7 +2008,7 @@ impl App {
             body = body.push(match h.pictures.get(&path) {
                 Some(Some(p)) => {
                     let k = (most.0 / p.w).min(most.1 / p.h).min(1.);
-                    Element::from(image(p.at(self.started.elapsed())).width(p.w * k).height(p.h * k))
+                    self.moving(p, k)
                 }
                 _ => mono("Picture", 14., self.faint()).into(),
             });
@@ -2014,7 +2032,7 @@ impl App {
         if !m.reactions.is_empty() {
             let all = m.reactions.iter().map(|r| {
                 let label = match reaction_picture(&r.emoji).map(|path| h.pictures.get(&path)) {
-                    Some(Some(Some(p))) => image(p.at(self.started.elapsed())).height(24).into(),
+                    Some(Some(Some(p))) => self.moving(p, 24. / p.h),
                     Some(_) => word("Picture", &r.user_ids),
                     None => word(&r.emoji, &r.user_ids),
                 };
@@ -2161,9 +2179,6 @@ impl Home {
         need.retain(|path| seen.insert(path.clone()));
         need
     }
-    fn moves(&self) -> bool {
-        self.needed().iter().any(|path| matches!(self.pictures.get(path), Some(Some(p)) if p.moves()))
-    }
     /// Takes note of a new emoji. It can be heard of twice: as an answer and as news.
     fn know(&mut self, e: Emoji) {
         self.emojis.retain(|old| old.id != e.id);
@@ -2225,6 +2240,9 @@ impl Home {
     fn put(&mut self, m: Msg) {
         if let Some(log) = self.logs.get_mut(&m.channel_id) {
             log.msgs.entry(m.id).or_insert(m);
+            if !log.back && log.msgs.len() >= 2 * KEPT {
+                log.trim();
+            }
         }
     }
     /// Someone's own picture, or the drawn one.
@@ -2589,6 +2607,7 @@ async fn guest(args: &[String], how: &[String]) {
     let room = s.clone().channels().await.expect("list the channels").0.into_iter().find(|c| c.kind == "voice").expect("a voice channel").id;
     let pass = s.clone().pass(room).await.expect("get a pass");
     let feed = Arc::<Feed>::default();
+    feed.watch(true);
     let (call, mut events) = voice::join(pass.url, pass.token, Audio::Silent, feed.clone());
     line.voice(Some(room), false, false);
     if how.iter().any(|a| a == "share") {

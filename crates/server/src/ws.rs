@@ -55,7 +55,6 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
         Some(token) => authenticate(&chat, token).await.ok(),
         None => None,
     };
-    let mobile = auth.as_ref().is_some_and(|value| value["client"] == "mobile");
     let Some(user) = user else {
         let _ = send(
             &mut socket,
@@ -67,8 +66,7 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
 
     // Subscribe before announcing, so nothing sent in between is missed.
     let mut events = chat.hub.subscribe();
-    let foreground = auth.as_ref().and_then(|value| value["foreground"].as_bool()).unwrap_or(true);
-    chat.hub.connect_session(user.id, &user.session, mobile, foreground);
+    chat.hub.connect_session(user.id, &user.session);
     let mut visible_voice = Vec::new();
     for event in chat.hub.voice_snapshot() {
         if let Some(id) = event["channelId"].as_i64() {
@@ -77,14 +75,13 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
             }
         }
     }
-    let (online, statuses, mobile_users) = chat.hub.presence_snapshot();
+    let (online, statuses) = chat.hub.presence_snapshot();
     let ready = json!({
         "type": "ready",
         "user": user.public(),
         "online": online,
         "voice": visible_voice,
         "statuses": statuses,
-        "mobile": mobile_users,
     });
     if !send(&mut socket, ready).await {
         chat.hub.disconnect(user.id, &user.session);
@@ -99,13 +96,6 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                     Message::Text(text) => {
                         let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
                         match frame["type"].as_str() {
-                            Some("foreground") if mobile => {
-                                if let Some(active) = frame["active"].as_bool()
-                                    && chat.allow(&format!("foreground:{}", user.id), 10, Duration::from_secs(10))
-                                {
-                                    chat.hub.set_mobile_foreground(user.id, &user.session, active);
-                                }
-                            }
                             Some("ping") => {
                                 if !send(&mut socket, json!({ "type": "pong" })).await { break }
                             }
@@ -133,21 +123,12 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                                         Some(VoiceState {
                                             channel_id,
                                             muted: frame["muted"].as_bool().unwrap_or(false),
-                                            deafened: frame["deafened"].as_bool().unwrap_or(false),
                                             sharing: frame["sharing"].as_bool().unwrap_or(false),
                                         })
                                     }
                                 };
-                                let updating = next.is_none() && frame["channelId"].is_null() && frame["reason"] == "updating";
                                 if chat.hub.set_voice(user.id, next) {
-                                    let mut event = voice_event(user.id, next);
-                                    if updating { event["reason"] = json!("updating"); }
-                                    chat.hub.publish(event);
-                                }
-                                if updating {
-                                    if let Some(id) = frame["requestId"].as_str().filter(|id| id.len() <= 64) {
-                                        if !send(&mut socket,json!({"type":"voice_update_ack","requestId":id})).await { break }
-                                    }
+                                    chat.hub.publish(voice_event(user.id, next));
                                 }
                             }
                             Some("typing") => {
@@ -169,50 +150,46 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
             }
             event = events.recv() => {
                 match event {
-                    Ok(text) => {
-                        // Parsed once: every event used to be decoded up to
-                        // three times per connected client.
-                        let event = serde_json::from_str::<Value>(&text).ok();
-                        if let Some(event) = &event {
-                            // An admin disabling this account ends this connection.
-                            if event["type"] == "account_disabled" && event["userId"] == user.id {
-                                break;
-                            }
-                            // Sessions signed out (a password change or reset, or signing out):
-                            // their connections end too, instead of going on receiving events
-                            // until they next reconnect. Only for this server; never sent on.
-                            if event["type"] == "sessions_revoked" {
-                                if event["userId"] == user.id {
-                                    let revoked = match event["only"].as_str() {
-                                        Some(only) => only == user.session,
-                                        None => event["keep"].as_str() != Some(user.session.as_str()),
-                                    };
-                                    if revoked {
-                                        // Signing out needs no telling; a password change elsewhere does.
-                                        if event["only"].is_null() {
-                                            let _ = send(&mut socket, json!({ "type": "error", "message": "unauthorized" })).await;
-                                        }
-                                        break;
+                    Ok(sent) => {
+                        let event = &sent.event;
+                        // An admin disabling this account ends this connection.
+                        if event["type"] == "account_disabled" && event["userId"] == user.id {
+                            break;
+                        }
+                        // Sessions signed out (a password change or reset, or signing out):
+                        // their connections end too, instead of going on receiving events
+                        // until they next reconnect. Only for this server; never sent on.
+                        if event["type"] == "sessions_revoked" {
+                            if event["userId"] == user.id {
+                                let revoked = match event["only"].as_str() {
+                                    Some(only) => only == user.session,
+                                    None => event["keep"].as_str() != Some(user.session.as_str()),
+                                };
+                                if revoked {
+                                    // Signing out needs no telling; a password change elsewhere does.
+                                    if event["only"].is_null() {
+                                        let _ = send(&mut socket, json!({ "type": "error", "message": "unauthorized" })).await;
                                     }
-                                }
-                                continue;
-                            }
-                            // Voice presence in a server is visible only to its members.
-                            if event["type"] == "voice" {
-                                if let Some(id) = event["channelId"].as_i64() {
-                                    if access::ensure_read(&chat, &user, id).await.is_err() { continue; }
+                                    break;
                                 }
                             }
-                            // Events about a private channel or a direct message name who
-                            // may hear them.
-                            if event["audience"]
-                                .as_array()
-                                .is_some_and(|people| !people.iter().any(|id| *id == user.id))
-                            {
-                                continue;
+                            continue;
+                        }
+                        // Voice presence in a server is visible only to its members.
+                        if event["type"] == "voice" {
+                            if let Some(id) = event["channelId"].as_i64() {
+                                if access::ensure_read(&chat, &user, id).await.is_err() { continue; }
                             }
                         }
-                        if socket.send(Message::Text(text.as_str().into())).await.is_err() { break }
+                        // Events about a private channel or a direct message name who
+                        // may hear them.
+                        if event["audience"]
+                            .as_array()
+                            .is_some_and(|people| !people.iter().any(|id| *id == user.id))
+                        {
+                            continue;
+                        }
+                        if socket.send(Message::Text(sent.text.as_str().into())).await.is_err() { break }
                     }
                     // Too far behind to catch up: let the client reconnect and resync.
                     Err(RecvError::Lagged(_)) => {
@@ -230,46 +207,6 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
         if chat.hub.set_voice(user.id, None) {
             chat.hub.publish(crate::chat::voice_left(user.id, "disconnected"));
         }
-    }
-}
-
-#[cfg(test)]
-mod update_tests {
-    use super::*;
-    use axum::{body::{Body,to_bytes},http::Request};
-    use futures_util::{SinkExt,StreamExt};
-    use tower::ServiceExt;
-    #[tokio::test]
-    async fn update_departure_is_acknowledged_once_and_cannot_name_another_user() {
-        let db=crate::db::open_memory().await.unwrap();
-        let chat=Arc::new(crate::chat::Chat::new(db,"update-test".into()));
-        let app=crate::router(Arc::new(AppState{chat:chat.clone()}));
-        let res=app.clone().oneshot(Request::builder().method("POST").uri("/api/auth/register").header("content-type","application/json").body(Body::from(json!({"username":"updater","password":"correct horse battery","inviteCode":"update-test"}).to_string())).unwrap()).await.unwrap();
-        let data:Value=serde_json::from_slice(&to_bytes(res.into_body(),1<<20).await.unwrap()).unwrap();
-        let id=data["user"]["id"].as_i64().unwrap();
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr=listener.local_addr().unwrap();
-        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
-        let (mut client,_)=tokio_tungstenite::connect_async(format!("ws://{addr}/api/ws")).await.unwrap();
-        client.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"auth","token":data["token"]}).to_string().into())).await.unwrap();
-        loop {let msg=client.next().await.unwrap().unwrap();if let Ok(text)=msg.to_text(){if serde_json::from_str::<Value>(text).unwrap()["type"]=="ready"{break}}}
-        let state=crate::chat::VoiceState{channel_id:7,muted:false,deafened:false,sharing:false};
-        chat.hub.set_voice(id,Some(state));chat.hub.set_voice(id+100,Some(state));
-        let mut events=chat.hub.subscribe();
-        client.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"voice","channelId":null,"reason":"updating","requestId":"test-update","userId":id+100}).to_string().into())).await.unwrap();
-        let event=tokio::time::timeout(Duration::from_secs(2),events.recv()).await.unwrap().unwrap();
-        let event:Value=serde_json::from_str(&event).unwrap();
-        assert_eq!(event["type"],"voice");assert_eq!(event["userId"],id);assert_eq!(event["reason"],"updating");
-        assert!(chat.hub.voice_of(id).is_none());assert!(chat.hub.voice_of(id+100).is_some());
-        loop {let msg=client.next().await.unwrap().unwrap();if let Ok(text)=msg.to_text(){let frame:Value=serde_json::from_str(text).unwrap();if frame["type"]=="voice_update_ack"{assert_eq!(frame["requestId"],"test-update");break}}}
-        // The ordinary shutdown frame after the update notice must not emit another leave.
-        client.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"voice","channelId":null}).to_string().into())).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(75),events.recv()).await.is_err());
-        chat.hub.set_voice(id,Some(state));
-        client.send(tokio_tungstenite::tungstenite::Message::Text(json!({"type":"voice","channelId":null,"reason":"unknown"}).to_string().into())).await.unwrap();
-        let event=tokio::time::timeout(Duration::from_secs(2),events.recv()).await.unwrap().unwrap();
-        assert!(serde_json::from_str::<Value>(&event).unwrap()["reason"].is_null());
-        server.abort();
     }
 }
 

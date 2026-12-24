@@ -92,24 +92,6 @@ pub fn invite_hash(code: &str) -> String {
     token_hash(&normal)
 }
 
-/// Adds invite hashes (one per line) from a file; ones already known are skipped.
-pub async fn import_invites(chat: &Chat, text: &str) -> usize {
-    let mut added = 0;
-    for line in text.lines().map(str::trim) {
-        if line.len() != 64 || !line.chars().all(|c| c.is_ascii_hexdigit()) {
-            continue;
-        }
-        let done =
-            sqlx::query("INSERT OR IGNORE INTO invites (code_hash, created_at) VALUES (?, ?)")
-                .bind(line.to_ascii_lowercase())
-                .bind(now_ms())
-                .execute(&chat.db)
-                .await;
-        added += done.map_or(0, |done| done.rows_affected() as usize);
-    }
-    added
-}
-
 fn new_token() -> String {
     let mut bytes = [0u8; 32];
     rand::fill(&mut bytes);

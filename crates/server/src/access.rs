@@ -96,12 +96,10 @@ async fn can_read(chat: &Chat, user_id: i64, admin: bool, channel_id: i64) -> Re
     }
 }
 
-/// Whether this person may open a file: their own, one that is for everyone (a sticker, an emoji, a favorite
-/// GIF), or one in a message or reaction that they can see now. The rules for channels are those of `ensure_read`.
+/// Whether this person may open a file: their own, one that is for everyone (a sticker or an emoji), or one in a message or reaction that they can see now. The rules for channels are those of `ensure_read`.
 pub async fn may_open(chat: &Chat, user: &AuthUser, media_id: &str) -> Result<bool, ApiError> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM media a WHERE a.id = ?1 AND (a.kind = 'sticker' OR a.created_by = ?2 \
-           OR EXISTS (SELECT 1 FROM gif_favorites WHERE media_id = ?1) \
            OR EXISTS (SELECT 1 FROM channels c WHERE c.id IN ( \
                 SELECT channel_id FROM messages WHERE attachment_id = ?1 AND deleted_at IS NULL \
                 UNION SELECT m.channel_id FROM reactions r JOIN messages m ON m.id = r.message_id \

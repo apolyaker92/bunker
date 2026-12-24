@@ -439,6 +439,10 @@ fn files_that_do_not_go_come_back() {
     assert_eq!(ann.texts(), ["after"]);
 }
 
+fn moves(a: &App) -> bool {
+    a.home.as_ref().unwrap().pictures.values().flatten().any(Picture::moves)
+}
+
 /// A GIF whose frames are each one color, shown for these times.
 fn gif(w: u32, h: u32, times: &[u32]) -> Vec<u8> {
     use ::image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
@@ -455,7 +459,7 @@ fn gif(w: u32, h: u32, times: &[u32]) -> Vec<u8> {
 fn gifs_move_and_stay_small_in_memory() {
     let p = decode(&gif(20, 10, &[200, 0, 300]), ROOM).unwrap();
     assert_eq!(p.frames.iter().map(|f| f.1).collect::<Vec<_>>(), [200, 300, 600], "no time means a tenth of a second");
-    let at = |ms| p.at(Duration::from_millis(ms)).id();
+    let at = |ms| p.frame(Duration::from_millis(ms)).0.id();
     assert!(at(0) == at(199) && at(0) != at(200) && at(600) == at(0) && at(599) == p.frames[2].0.id());
     let long = decode(&gif(420, 320, &[50; 100]), ROOM).unwrap();
     assert!(long.bytes() <= 20 << 20 && long.moves());
@@ -540,7 +544,7 @@ fn sending_a_gif_again() {
     ann.does(Message::Attach(now, vec![dir.file("dance.gif", &gif(60, 40, &[100, 100]))]));
     ann.until("it is attached", |a| a.home.as_ref().unwrap().drafts.get(&now).is_some_and(|d| d.files.len() == 1));
     ann.does(Message::Send);
-    ben.until("Ben sees it move", |a| a.home.as_ref().unwrap().moving);
+    ben.until("Ben sees it move", moves);
 
     ben.writes("half a thought");
     ben.does(Message::Reply(messages(&ben.app)[0].id));
@@ -567,7 +571,7 @@ fn a_gif_from_giphy() {
     ann.does(Message::SendGif(Gif::Giphy { title: "A test".into(), preview_url: url.clone(), url }));
     ann.until("it is sent", |a| messages(a).len() == 1);
     assert_eq!(messages(&ann.app)[0].attachment.as_ref().unwrap().name.as_deref(), Some("A test.gif"));
-    ann.until("it moves", |a| a.home.as_ref().unwrap().moving);
+    ann.until("it moves", moves);
 }
 
 /// Draws the interface to files, without a window: `CHAT_LOOK=<folder> ICED_TEST_BACKEND=tiny-skia`.
@@ -777,6 +781,7 @@ fn a_real_call_through_the_server() {
     ben.does(Message::Join(room));
     ben.until("Ben hears Ann", |a| a.call.as_ref().is_some_and(|c| c.people.iter().any(|p| p.name == "ann" && p.talking)));
     ann.does(Message::Pick(Some(Pick::Test)));
+    ben.app.feed.watch(true);
     ben.until("Ben sees her screen", |a| a.feed.latest().is_some_and(|p| (p.w, p.h) == (1920, 1080)));
     ann.until("Ann knows she is sharing", |a| a.call.as_ref().is_some_and(|c| c.sharing));
 
@@ -1353,4 +1358,50 @@ fn an_edit_is_sent_even_if_its_message_is_no_longer_loaded() {
     ann.until("it is saved", |a| a.home.as_ref().unwrap().editing.is_none());
     let page = rt.block_on(ann.home().s.clone().history(now, None)).unwrap();
     assert!(page.messages.iter().any(|m| m.content == "the"));
+}
+
+#[test]
+fn only_the_newest_messages_stay_in_memory() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    ann.says("hello");
+    ann.until("it is there", |a| messages(a).len() == 1);
+    let (now, m) = (ann.home().now.unwrap(), messages(&ann.app)[0].clone());
+    let h = ann.app.home.as_mut().unwrap();
+    let fill = |h: &mut Home, ids: std::ops::Range<i64>| ids.for_each(|id| h.put(Msg { id, ..m.clone() }));
+    let count = |h: &Home| h.logs[&now].msgs.len();
+    fill(h, 1000..2000);
+    assert!((KEPT..2 * KEPT).contains(&count(h)) && h.logs[&now].more);
+    assert_eq!(*h.logs[&now].msgs.keys().next_back().unwrap(), 1999);
+    // Not while someone looks at older ones, but when they leave
+    h.logs.get_mut(&now).unwrap().back = true;
+    fill(h, 2000..3000);
+    assert!(count(h) >= 1000);
+    let first = *h.logs[&now].msgs.keys().next().unwrap();
+    drop(ann.app.update(Message::Open(now + 1)));
+    let h = ann.app.home.as_ref().unwrap();
+    assert_eq!(count(h), KEPT);
+    // An older page that was on its way would leave a gap
+    let page = Page { messages: vec![Msg { id: 1, ..m.clone() }], has_more: false };
+    drop(ann.app.update(Message::History(now, Some(first), Ok(page))));
+    let h = ann.app.home.as_ref().unwrap();
+    assert!(count(h) == KEPT && h.logs[&now].more);
+}
+
+#[test]
+fn a_shared_screen_is_watched_only_while_it_is_looked_at() {
+    use iced::futures::{FutureExt, StreamExt};
+    use livekit::webrtc::video_frame::I420Buffer;
+    let feed = Arc::<Feed>::default();
+    let mut news = Box::pin(video::Watched(feed.clone()).news());
+    assert!(feed.watched() && news.next().now_or_never().is_none());
+    for _ in 0..3 {
+        feed.put(&I420Buffer::new(4, 2));
+    }
+    let heard = std::iter::from_fn(|| news.next().now_or_never()).count();
+    assert!((1..3).contains(&heard), "late pictures are skipped: {heard}");
+    let p = feed.latest().unwrap();
+    assert_eq!((p.w, p.h, p.px.len()), (4, 2, 32));
+    drop(news);
+    assert!(!feed.watched());
 }

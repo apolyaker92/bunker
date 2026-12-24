@@ -63,62 +63,6 @@ async fn private_servers_scope_channels_and_enforce_membership() {
     .await;
     assert_eq!(status, StatusCode::OK, "{made}");
     let id = made["server"]["id"].as_i64().unwrap();
-    let icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aE1cAAAAASUVORK5CYII=";
-    let icon_path = format!("/api/servers/{id}/icon");
-    for token in [&member, &outsider] {
-        assert_eq!(
-            call(
-                &app,
-                "PUT",
-                &icon_path,
-                Some(token),
-                Some(json!({"iconDataUrl":icon}))
-            )
-            .await
-            .0,
-            StatusCode::FORBIDDEN
-        );
-    }
-    assert_eq!(
-        call(
-            &app,
-            "PUT",
-            &icon_path,
-            Some(&owner),
-            Some(json!({"iconDataUrl":"data:image/svg+xml;base64,PHN2Zz4="}))
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        call(
-            &app,
-            "PUT",
-            &icon_path,
-            Some(&owner),
-            Some(json!({"iconDataUrl":icon}))
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let (_, pictured) = call(&app, "GET", "/api/servers", Some(&member), None).await;
-    assert_eq!(pictured["servers"][0]["iconDataUrl"], icon);
-    assert_eq!(
-        call(
-            &app,
-            "PUT",
-            &icon_path,
-            Some(&owner),
-            Some(json!({"iconDataUrl":null}))
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let (_, reset) = call(&app, "GET", "/api/servers", Some(&member), None).await;
-    assert!(reset["servers"][0]["iconDataUrl"].is_null());
     assert_eq!(
         call(&app, "DELETE", "/api/servers/home", Some(&owner), None)
             .await
@@ -519,7 +463,6 @@ async fn voice_presence_is_tracked_and_cleared() {
     let state = chat::VoiceState {
         channel_id: 3,
         muted: true,
-        deafened: false,
         sharing: false,
     };
     assert!(chat.hub.set_voice(7, Some(state)));
@@ -594,7 +537,7 @@ async fn direct_messages_private_and_read_only_channels() {
     assert_eq!(status, StatusCode::OK);
     // The live event names its audience: just the two of them.
     let event: serde_json::Value =
-        serde_json::from_str(events.try_recv().unwrap().as_str()).unwrap();
+        serde_json::from_str(events.try_recv().unwrap().text.as_str()).unwrap();
     assert_eq!(event["audience"], serde_json::json!([bob_id, carol_id]));
 
     // Carol reads it; Alice, though an admin, cannot see the channel at all.
@@ -801,7 +744,7 @@ async fn searching_too_fast_is_refused() {
 async fn messages_can_be_replied_to_edited_searched_and_seen() {
     let app = chat_app().await;
     let (alice, _) = register(&app, "alice").await;
-    let (bob, bob_id) = register(&app, "bob").await;
+    let (bob, _) = register(&app, "bob").await;
     let (_, list) = call(&app, "GET", "/api/channels", Some(&alice), None).await;
     let general = list["channels"]
         .as_array()
@@ -872,31 +815,6 @@ async fn messages_can_be_replied_to_edited_searched_and_seen() {
     assert_eq!(found["messages"].as_array().unwrap().len(), 1);
     let (_, none) = call(&app, "GET", "/api/search?q=%25", Some(&bob), None).await;
     assert_eq!(none["messages"].as_array().unwrap().len(), 0);
-
-    // How far each person has read.
-    let (_, _) = call(
-        &app,
-        "POST",
-        &format!("/api/channels/{general}/read"),
-        Some(&bob),
-        Some(serde_json::json!({ "messageId": id })),
-    )
-    .await;
-    let (_, reads) = call(
-        &app,
-        "GET",
-        &format!("/api/channels/{general}/reads"),
-        Some(&alice),
-        None,
-    )
-    .await;
-    assert!(
-        reads["reads"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["userId"] == bob_id && r["messageId"] == id)
-    );
 
     // A reply to a deleted message says so.
     call(
@@ -1154,7 +1072,7 @@ async fn an_event_goes_to_nobody_when_its_audience_is_unknown() {
     let mut events = state.chat.hub.subscribe();
     let secret = serde_json::json!({ "type": "message", "text": "secret" });
     access::publish(&state.chat, dm, secret.clone()).await;
-    assert!(events.try_recv().unwrap().contains("audience"));
+    assert!(events.try_recv().unwrap().text.contains("audience"));
     access::publish(&state.chat, 99_999, secret.clone()).await;
     state.chat.db.close().await;
     access::publish(&state.chat, dm, secret).await;
@@ -1162,19 +1080,21 @@ async fn an_event_goes_to_nobody_when_its_audience_is_unknown() {
 }
 
 #[tokio::test]
-async fn reading_is_only_news_when_something_new_was_read() {
-    let state = chat_state().await;
-    let app = router(state.clone());
+async fn nobody_reads_what_is_not_written_yet() {
+    let app = chat_app().await;
     let (ann, _) = register(&app, "ann").await;
-    let (_, list) = call(&app, "GET", "/api/channels", Some(&ann), None).await;
-    let id = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].clone();
-    for text in ["one", "two"] {
-        call(&app, "POST", &format!("/api/channels/{id}/messages"), Some(&ann), Some(serde_json::json!({ "content": text }))).await;
-    }
-    let mut events = state.chat.hub.subscribe();
-    for upto in [1_000_000, 1_000_001, 1] {
+    let (ben, _) = register(&app, "ben").await;
+    let general = || async {
+        let (_, list) = call(&app, "GET", "/api/channels", Some(&ann), None).await;
+        list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap().clone()
+    };
+    let id = general().await["id"].clone();
+    let say = |text: &'static str| call(&app, "POST", Box::leak(format!("/api/channels/{id}/messages").into_boxed_str()), Some(&ben), Some(serde_json::json!({ "content": text })));
+    say("one").await;
+    for upto in [1_000_000, 0] {
         assert_eq!(call(&app, "POST", &format!("/api/channels/{id}/read"), Some(&ann), Some(serde_json::json!({ "messageId": upto }))).await.0, StatusCode::OK);
+        assert_eq!(general().await["unread"], 0);
     }
-    assert!(events.try_recv().unwrap().contains("\"messageId\":2"));
-    assert!(events.try_recv().is_err());
+    say("two").await;
+    assert_eq!(general().await["unread"], 1);
 }

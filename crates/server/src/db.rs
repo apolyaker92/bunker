@@ -8,7 +8,7 @@ use std::{
 
 use sqlx::{
     SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -23,6 +23,8 @@ pub async fn open(path: &Path) -> Result<SqlitePool, BoxError> {
         .create_if_missing(true)
         // Readers do not block the writer, and a crash cannot corrupt the file.
         .journal_mode(SqliteJournalMode::Wal)
+        // The last messages may be lost in a power cut, but nothing else
+        .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new()

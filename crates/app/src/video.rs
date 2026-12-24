@@ -5,8 +5,11 @@ use iced::wgpu;
 use iced::widget::shader::{self, Pipeline, Primitive, Viewport};
 use iced::{Rectangle, mouse};
 use livekit::webrtc::video_frame::{VideoBuffer, VideoFormatType};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use iced::futures::{Stream, stream};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 pub struct Picture {
     id: u64,
@@ -27,22 +30,70 @@ pub struct Feed {
     picture: Mutex<Option<Arc<Picture>>>,
     /// How many pictures have arrived.
     pub arrived: AtomicU64,
+    /// The memory of an old picture, for the next one.
+    spare: Mutex<Vec<u8>>,
+    news: Notify,
+    watched: AtomicBool,
+    /// Someone looks again.
+    pub back: Notify,
 }
 
 impl Feed {
     pub fn put(&self, b: &dyn VideoBuffer) {
         let (w, h) = (b.width(), b.height());
-        let mut px = vec![0; (w * h * 4) as usize];
+        let mut px = std::mem::take(&mut *self.spare.lock().unwrap());
+        px.resize((w * h * 4) as usize, 0);
         // "ABGR" is named from the high byte down: in memory it is red, green, blue, alpha
         b.to_argb(VideoFormatType::ABGR, &mut px, w * 4, w as i32, h as i32);
         let id = self.arrived.fetch_add(1, Relaxed) + 1;
-        *self.picture.lock().unwrap() = Some(Arc::new(Picture { id, w, h, px }));
+        let old = self.picture.lock().unwrap().replace(Arc::new(Picture { id, w, h, px }));
+        if let Some(old) = old.and_then(Arc::into_inner) {
+            *self.spare.lock().unwrap() = old.px;
+        }
+        self.news.notify_one();
+    }
+    /// Pictures are only worth unpacking while someone looks.
+    pub fn watch(&self, on: bool) {
+        if !self.watched.swap(on, Relaxed) && on {
+            self.back.notify_one();
+        }
+    }
+    pub fn watched(&self) -> bool {
+        self.watched.load(Relaxed)
     }
     pub fn clear(&self) {
         *self.picture.lock().unwrap() = None;
+        *self.spare.lock().unwrap() = vec![];
+        self.news.notify_one();
     }
     pub fn latest(&self) -> Option<Arc<Picture>> {
         self.picture.lock().unwrap().clone()
+    }
+}
+
+/// The feed is watched for as long as its news is listened to.
+pub struct Watched(pub Arc<Feed>);
+
+impl Hash for Watched {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        Arc::as_ptr(&self.0).hash(h);
+    }
+}
+struct Looking(Arc<Feed>);
+impl Drop for Looking {
+    fn drop(&mut self) {
+        self.0.watch(false);
+    }
+}
+
+impl Watched {
+    /// Says when there is a new picture.
+    pub fn news(&self) -> impl Stream<Item = ()> + use<> {
+        self.0.watch(true);
+        stream::unfold(Looking(self.0.clone()), |feed| async {
+            feed.0.news.notified().await;
+            Some(((), feed))
+        })
     }
 }
 

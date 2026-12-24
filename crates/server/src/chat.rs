@@ -195,9 +195,15 @@ impl Limiter {
     }
 }
 
+/// An event, written out once for everyone.
+pub struct Sent {
+    pub event: serde_json::Value,
+    pub text: String,
+}
+
 /// Fan-out of live events to every connected client, and who is online.
 pub struct Hub {
-    events: broadcast::Sender<Arc<String>>,
+    events: broadcast::Sender<Arc<Sent>>,
     connections: Mutex<HashMap<i64, HashMap<String, ClientPresence>>>,
     voice: Mutex<HashMap<i64, VoiceState>>,
 }
@@ -206,50 +212,29 @@ pub struct Hub {
 struct ClientPresence {
     count: usize,
     status: String,
-    mobile: bool,
-    foreground: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct UserPresence {
     online: bool,
     status: &'static str,
-    mobile: bool,
 }
 
 impl UserPresence {
     fn from_clients(clients: &HashMap<String, ClientPresence>) -> Self {
         let online = clients.values().any(|client| client.count > 0);
-        let mut active_desktop = false;
-        let mut active_mobile = false;
-        let mut dnd = false;
-        let mut available = false;
-        let mut away = false;
-        for client in clients.values().filter(|client| !online || client.count > 0) {
-            let active = !client.mobile || client.foreground;
-            dnd |= client.status == "dnd";
-            away |= client.status == "away" || !active;
-            if active && client.status != "away" {
-                available = true;
-                active_mobile |= client.mobile;
-                active_desktop |= !client.mobile;
-            }
-        }
-        Self {
-            online,
-            status: if dnd { "dnd" } else if !available && away { "away" } else { "online" },
-            mobile: online && active_mobile && !active_desktop,
-        }
+        let all: Vec<_> = clients.values().filter(|c| !online || c.count > 0).map(|c| c.status.as_str()).collect();
+        let away = !all.is_empty() && all.iter().all(|s| *s == "away");
+        let status = if all.contains(&"dnd") { "dnd" } else if away { "away" } else { "online" };
+        Self { online, status }
     }
 }
 
-/// Who is in which voice channel, and what their microphone and headphones are
-/// doing. Reported by each app over its live connection; cleared when it drops.
+/// Who is in which voice channel, and what they are doing there. Reported by each app over its live connection; cleared when it drops.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct VoiceState {
     pub channel_id: i64,
     pub muted: bool,
-    pub deafened: bool,
     pub sharing: bool,
 }
 
@@ -259,13 +244,12 @@ pub fn voice_event(user_id: i64, state: Option<VoiceState>) -> serde_json::Value
         "userId": user_id,
         "channelId": state.map(|s| s.channel_id),
         "muted": state.is_some_and(|s| s.muted),
-        "deafened": state.is_some_and(|s| s.deafened),
         "sharing": state.is_some_and(|s| s.sharing),
     })
 }
 
 /// Someone leaving a call for a reason other than hanging up: "kicked",
-/// "timed out" or "disconnected". Other apps use it for the spoken line.
+/// "timed out" or "disconnected".
 pub fn voice_left(user_id: i64, reason: &str) -> serde_json::Value {
     let mut event = voice_event(user_id, None);
     event["reason"] = json!(reason);
@@ -310,10 +294,9 @@ impl Hub {
             .collect()
     }
 
-    pub fn presence_snapshot(&self) -> (Vec<i64>, HashMap<i64, &'static str>, Vec<i64>) {
+    pub fn presence_snapshot(&self) -> (Vec<i64>, HashMap<i64, &'static str>) {
         let mut online = Vec::new();
         let mut statuses = HashMap::new();
-        let mut mobile = Vec::new();
         for (&id, clients) in self.connections.lock().unwrap().iter() {
             let presence = UserPresence::from_clients(clients);
             if presence.online {
@@ -322,32 +305,18 @@ impl Hub {
             if presence.status != "online" {
                 statuses.insert(id, presence.status);
             }
-            if presence.mobile {
-                mobile.push(id);
-            }
         }
-        (online, statuses, mobile)
+        (online, statuses)
     }
 
     fn publish_presence(&self, user_id: i64, before: UserPresence, after: UserPresence) {
-        if before.online != after.online || before.mobile != after.mobile {
+        if before.online != after.online {
             self.publish(json!({
-                "type": "presence", "userId": user_id, "online": after.online, "mobile": after.mobile,
+                "type": "presence", "userId": user_id, "online": after.online,
             }));
         }
         if before.status != after.status {
             self.publish(json!({"type": "status", "userId": user_id, "status": after.status}));
-        }
-    }
-
-    pub fn set_mobile_foreground(&self, user_id: i64, session: &str, foreground: bool) {
-        let mut connections = self.connections.lock().unwrap();
-        if let Some(clients) = connections.get_mut(&user_id) {
-            let before = UserPresence::from_clients(clients);
-            if let Some(client) = clients.get_mut(session).filter(|client| client.mobile) {
-                client.foreground = foreground;
-            }
-            self.publish_presence(user_id, before, UserPresence::from_clients(clients));
         }
     }
 
@@ -400,26 +369,23 @@ impl Hub {
 
     pub fn publish(&self, event: serde_json::Value) {
         // No receivers is fine: nobody is connected.
-        let _ = self.events.send(Arc::new(event.to_string()));
+        let _ = self.events.send(Arc::new(Sent { text: event.to_string(), event }));
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<String>> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Sent>> {
         self.events.subscribe()
     }
 
     #[cfg(test)]
     pub fn connect(&self, user_id: i64) {
-        self.connect_session(user_id, "", false, true);
+        self.connect_session(user_id, "");
     }
 
-    pub fn connect_session(&self, user_id: i64, session: &str, mobile: bool, foreground: bool) {
+    pub fn connect_session(&self, user_id: i64, session: &str) {
         let mut connections = self.connections.lock().unwrap();
         let clients = connections.entry(user_id).or_default();
         let before = UserPresence::from_clients(clients);
-        let client = clients.entry(session.to_owned()).or_default();
-        client.count += 1;
-        client.mobile = mobile;
-        client.foreground = foreground;
+        clients.entry(session.to_owned()).or_default().count += 1;
         self.publish_presence(user_id, before, UserPresence::from_clients(clients));
     }
 
@@ -439,11 +405,10 @@ impl Hub {
             connections.remove(&user_id);
         }
         let after = connections.get(&user_id)
-            .map_or_else(|| UserPresence { online: false, status: "online", mobile: false }, UserPresence::from_clients);
+            .map_or_else(|| UserPresence { online: false, status: "online" }, UserPresence::from_clients);
         self.publish_presence(user_id, before, after);
         last
     }
-
 }
 
 #[cfg(test)]
@@ -536,29 +501,19 @@ mod presence_tests {
     use super::Hub;
 
     #[test]
-    fn combines_desktop_and_foreground_mobile_sessions() {
+    fn someone_is_away_when_all_their_apps_are() {
         let hub = Hub::new();
-        hub.connect_session(1, "mac", false, true);
-        hub.connect_session(1, "windows", false, true);
+        hub.connect_session(1, "mac");
+        hub.connect_session(1, "windows");
         hub.set_status(1, "mac", "away");
         assert_eq!(hub.status_of(1), "online");
-
         hub.set_status(1, "windows", "away");
         assert_eq!(hub.status_of(1), "away");
-        hub.connect_session(1, "phone", true, true);
-        assert_eq!(hub.status_of(1), "online");
-        assert_eq!(hub.presence_snapshot().2, vec![1]);
-
-        hub.set_status(1, "mac", "online");
-        assert!(hub.presence_snapshot().2.is_empty());
+        hub.set_status(1, "mac", "dnd");
+        assert_eq!(hub.status_of(1), "dnd");
         assert!(!hub.disconnect(1, "mac"));
-        assert_eq!(hub.presence_snapshot().2, vec![1]);
-        hub.set_mobile_foreground(1, "phone", false);
-        assert_eq!(hub.status_of(1), "away");
-        assert!(hub.presence_snapshot().2.is_empty());
-
-        assert!(!hub.disconnect(1, "windows"));
-        assert!(hub.disconnect(1, "phone"));
+        assert_eq!(hub.presence_snapshot(), (vec![1], [(1, "away")].into()));
+        assert!(hub.disconnect(1, "windows"));
         assert!(hub.online_ids().is_empty());
     }
 }
@@ -1081,56 +1036,19 @@ pub async fn mark_read(
 ) -> ApiResult<serde_json::Value> {
     let chat = chat(&state);
     crate::access::ensure_read(chat, &user, channel_id).await?;
-    // No further than the newest message, and only forwards: otherwise anyone could flood everyone with news of it
-    let read: Option<i64> = sqlx::query_scalar(
+    // No further than the newest message, and only forwards
+    sqlx::query(
         "INSERT INTO read_state (user_id, channel_id, last_read_id) \
          VALUES (?1, ?2, MIN(?3, (SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?2))) \
-         ON CONFLICT(user_id, channel_id) DO UPDATE SET last_read_id = excluded.last_read_id \
-         WHERE excluded.last_read_id > last_read_id RETURNING last_read_id",
+         ON CONFLICT(user_id, channel_id) DO UPDATE SET last_read_id = MAX(last_read_id, excluded.last_read_id)",
     )
     .bind(user.id)
     .bind(channel_id)
     .bind(request.message_id.max(0))
-    .fetch_optional(&chat.db)
+    .execute(&chat.db)
     .await
     .map_err(internal)?;
-    let Some(read) = read else { return Ok(Json(json!({ "ok": true }))) };
-    // Others see "seen by" update live.
-    crate::access::publish(
-        chat,
-        channel_id,
-        json!({
-            "type": "read", "channelId": channel_id, "userId": user.id,
-            "messageId": read,
-        }),
-    )
-    .await;
     Ok(Json(json!({ "ok": true })))
-}
-
-/// `GET /api/channels/{id}/reads`: how far each person has read, for "seen by".
-pub async fn reads(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(channel_id): Path<i64>,
-) -> ApiResult<serde_json::Value> {
-    let chat = chat(&state);
-    crate::access::ensure_read(chat, &user, channel_id).await?;
-    let rows = sqlx::query("SELECT user_id, last_read_id FROM read_state WHERE channel_id = ?")
-        .bind(channel_id)
-        .fetch_all(&chat.db)
-        .await
-        .map_err(internal)?;
-    let reads: Vec<_> = rows
-        .iter()
-        .map(|row| {
-            json!({
-                "userId": row.get::<i64, _>("user_id"),
-                "messageId": row.get::<i64, _>("last_read_id"),
-            })
-        })
-        .collect();
-    Ok(Json(json!({ "reads": reads })))
 }
 
 #[derive(Deserialize)]

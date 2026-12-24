@@ -399,7 +399,7 @@ pub async fn fetch(
                 .await
                 .map_err(|_| missing())?;
         }
-        Body::from_stream(tokio_util::io::ReaderStream::new(file.take(length)))
+        Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file.take(length), 64 * 1024))
     } else {
         let data = sqlx::query("SELECT data FROM media WHERE id = ?")
             .bind(&id)
@@ -421,13 +421,10 @@ fn sticker_json(row: &sqlx::sqlite::SqliteRow) -> Value {
         "name": row.get::<String, _>("name"),
         "mediaId": row.get::<String, _>("media_id"),
         "createdBy": row.get::<i64, _>("created_by"),
-        "favorite": row.try_get::<i64, _>("favorite").unwrap_or(0) != 0,
     })
 }
 
-const STICKER_SELECT: &str = "SELECT id, name, media_id, created_by, \
-     EXISTS (SELECT 1 FROM sticker_favorites f WHERE f.sticker_id = stickers.id) AS favorite \
-     FROM stickers";
+const STICKER_SELECT: &str = "SELECT id, name, media_id, created_by FROM stickers";
 
 /// `GET /api/stickers`: every sticker anyone made, newest last.
 pub async fn list_stickers(
@@ -515,49 +512,6 @@ pub async fn create_sticker(
     chat.hub
         .publish(json!({ "type": "sticker", "sticker": sticker }));
     Ok(Json(sticker))
-}
-
-#[derive(Deserialize)]
-pub struct FavoriteRequest {
-    on: bool,
-}
-
-/// `PUT /api/stickers/{id}/favorite`: star or unstar a sticker for the whole
-/// server (anyone can, and everyone sees it on the Server favorites tab).
-pub async fn favorite_sticker(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(id): Path<i64>,
-    Json(request): Json<FavoriteRequest>,
-) -> ApiResult<Value> {
-    crate::moderation::ensure_active(&user)?;
-    let chat = chat(&state);
-    sqlx::query("SELECT 1 FROM stickers WHERE id = ? AND deleted_at IS NULL")
-        .bind(id)
-        .fetch_optional(&chat.db)
-        .await
-        .map_err(internal)?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "No such sticker."))?;
-    if request.on {
-        sqlx::query(
-            "INSERT OR IGNORE INTO sticker_favorites (sticker_id, user_id, created_at) VALUES (?, ?, ?)",
-        )
-        .bind(id)
-        .bind(user.id)
-        .bind(now_ms())
-        .execute(&chat.db)
-        .await
-        .map_err(internal)?;
-    } else {
-        sqlx::query("DELETE FROM sticker_favorites WHERE sticker_id = ?")
-            .bind(id)
-            .execute(&chat.db)
-            .await
-            .map_err(internal)?;
-    }
-    chat.hub
-        .publish(json!({ "type": "sticker_favorite", "id": id, "favorite": request.on }));
-    Ok(Json(json!({ "ok": true })))
 }
 
 /// `DELETE /api/stickers/{id}`: the maker or an admin takes a sticker out of the

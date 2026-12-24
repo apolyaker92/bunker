@@ -10,7 +10,6 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -73,7 +72,7 @@ pub async fn require_owner(chat: &Chat, user: &AuthUser, id: i64) -> Result<(), 
 }
 pub async fn list(State(state): State<Arc<AppState>>, user: AuthUser) -> ApiResult<Value> {
     let chat = chat(&state);
-    let rows = sqlx::query("SELECT s.id, s.name, s.owner_id, s.icon_data_url FROM servers s JOIN server_members m ON m.server_id = s.id WHERE m.user_id = ? ORDER BY s.id").bind(user.id).fetch_all(&chat.db).await.map_err(internal)?;
+    let rows = sqlx::query("SELECT s.id, s.name, s.owner_id FROM servers s JOIN server_members m ON m.server_id = s.id WHERE m.user_id = ? ORDER BY s.id").bind(user.id).fetch_all(&chat.db).await.map_err(internal)?;
     // One query for every listed server's members, grouped here: this used
     // to run one query per server on an app-startup call.
     let member_rows = sqlx::query(
@@ -96,14 +95,13 @@ pub async fn list(State(state): State<Arc<AppState>>, user: AuthUser) -> ApiResu
     for row in rows {
         let id: i64 = row.get("id");
         let member_ids = members_by_server.remove(&id).unwrap_or_default();
-        servers.push(json!({"id":id,"name":row.get::<String,_>("name"),"ownerId":row.get::<i64,_>("owner_id"),"memberIds":member_ids,"iconDataUrl":row.get::<Option<String>,_>("icon_data_url")}));
+        servers.push(json!({"id":id,"name":row.get::<String,_>("name"),"ownerId":row.get::<i64,_>("owner_id"),"memberIds":member_ids}));
     }
     Ok(Json(json!({"servers":servers})))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewServer {
-    icon_data_url: Option<String>,
     name: String,
     members: Vec<i64>,
 }
@@ -131,14 +129,12 @@ pub async fn create(
             "Use a server name of 1–64 characters and at most 200 members.",
         ));
     }
-    validate_icon(request.icon_data_url.as_deref())?;
     let mut tx = chat.db.begin().await.map_err(internal)?;
     let id =
-        sqlx::query("INSERT INTO servers(name,owner_id,created_at,icon_data_url) VALUES(?,?,?,?)")
+        sqlx::query("INSERT INTO servers(name,owner_id,created_at) VALUES(?,?,?)")
             .bind(name)
             .bind(user.id)
             .bind(now_ms())
-            .bind(&request.icon_data_url)
             .execute(&mut *tx)
             .await
             .map_err(internal)?
@@ -171,7 +167,7 @@ pub async fn create(
     chat.hub
         .publish(json!({"type":"channels_changed","audience":ids}));
     Ok(Json(
-        json!({"server":{"id":id,"name":name,"ownerId":user.id,"memberIds":ids,"iconDataUrl":request.icon_data_url}}),
+        json!({"server":{"id":id,"name":name,"ownerId":user.id,"memberIds":ids}}),
     ))
 }
 #[derive(Deserialize)]
@@ -215,65 +211,6 @@ pub async fn create_channel(
     )
     .await;
     Ok(Json(json!({"channel":channel})))
-}
-
-fn validate_icon(icon: Option<&str>) -> Result<(), ApiError> {
-    let Some(icon) = icon else {
-        return Ok(());
-    };
-    let invalid = || {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            "Choose a PNG server picture up to 128 pixels and 32 KB.",
-        )
-    };
-    if icon.len() > 45000 {
-        return Err(invalid());
-    }
-    let encoded = icon
-        .strip_prefix("data:image/png;base64,")
-        .ok_or_else(invalid)?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| invalid())?;
-    if bytes.len() > 32768
-        || bytes.len() < 24
-        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || &bytes[12..16] != b"IHDR"
-    {
-        return Err(invalid());
-    }
-    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-    if width == 0 || height == 0 || width > 128 || height > 128 {
-        return Err(invalid());
-    }
-    Ok(())
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServerIcon {
-    icon_data_url: Option<String>,
-}
-pub async fn set_icon(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(id): Path<i64>,
-    Json(request): Json<ServerIcon>,
-) -> ApiResult<Value> {
-    crate::moderation::ensure_active(&user)?;
-    let chat = chat(&state);
-    require_owner(chat, &user, id).await?;
-    validate_icon(request.icon_data_url.as_deref())?;
-    sqlx::query("UPDATE servers SET icon_data_url=? WHERE id=?")
-        .bind(&request.icon_data_url)
-        .bind(id)
-        .execute(&chat.db)
-        .await
-        .map_err(internal)?;
-    chat.hub
-        .publish(json!({"type":"channels_changed","audience":members(chat,id).await?}));
-    Ok(Json(json!({"ok":true})))
 }
 
 /// Delete a private server atomically. Home is not a server record and cannot be deleted.

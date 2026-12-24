@@ -667,7 +667,7 @@ async fn a_surge_of_uploads_stops_everyone_until_an_admin_resumes() {
         .0,
         StatusCode::LOCKED
     );
-    assert!(events.try_recv().unwrap().contains("uploads_state"));
+    assert!(events.try_recv().unwrap().text.contains("uploads_state"));
     let leftovers = std::fs::read_dir(&chat.media_dir)
         .unwrap()
         .filter(|e| {
@@ -906,7 +906,7 @@ async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retenti
     );
     // Open apps are told.
     let event = events.try_recv().expect("a purge event");
-    assert!(event.contains("\"purge\""));
+    assert!(event.text.contains("\"purge\""));
     // Running it again finds nothing; a period of 0 keeps everything.
     assert_eq!(
         retention::purge(&chat, db::now_ms()).await.unwrap(),
@@ -1002,67 +1002,6 @@ async fn the_gif_browser_lists_shared_gifs_and_searches_giphy_when_a_key_is_set(
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Favoriting puts a GIF in everyone's "Shared here" list.
-    let favorite = |token: String, id: String| {
-        let app = app.clone();
-        async move {
-            call(
-                &app,
-                "POST",
-                "/api/gifs/favorites",
-                Some(&token),
-                Some(serde_json::json!({ "mediaId": id })),
-            )
-            .await
-            .0
-        }
-    };
-    // Alice's unposted upload is private to her.
-    assert_eq!(
-        favorite(bob.clone(), private["id"].as_str().unwrap().into()).await,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        favorite(alice.clone(), private["id"].as_str().unwrap().into()).await,
-        StatusCode::OK
-    );
-    let (_, shared) = call(&app, "GET", "/api/gifs/shared", Some(&bob), None).await;
-    let listed = shared["gifs"].as_array().unwrap();
-    assert_eq!(listed.len(), 2, "the favorite joins the shared GIF");
-    assert_eq!(listed[0]["mediaId"], private["id"]);
-    assert_eq!(listed[0]["favorite"], true);
-    assert_eq!(listed[1]["favorite"], false);
-    // Bob can favorite what is already shared, but not take away Alice's favorite.
-    assert_eq!(favorite(bob.clone(), gif_id.clone()).await, StatusCode::OK);
-    let remove = |token: String, id: String| {
-        let app = app.clone();
-        async move {
-            call(
-                &app,
-                "DELETE",
-                &format!("/api/gifs/favorites/{id}"),
-                Some(&token),
-                None,
-            )
-            .await
-            .0
-        }
-    };
-    assert_eq!(
-        remove(bob.clone(), private["id"].as_str().unwrap().into()).await,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        remove(alice.clone(), private["id"].as_str().unwrap().into()).await,
-        StatusCode::OK
-    );
-    assert_eq!(
-        remove(alice.clone(), private["id"].as_str().unwrap().into()).await,
-        StatusCode::NOT_FOUND
-    );
-    let (_, shared) = call(&app, "GET", "/api/gifs/shared", Some(&bob), None).await;
-    assert_eq!(shared["gifs"].as_array().unwrap().len(), 1);
 
     // Search is off without a key...
     let (_, config) = call(&app, "GET", "/api/gifs/config", Some(&bob), None).await;
@@ -1279,71 +1218,6 @@ async fn anyone_can_make_stickers_and_send_them() {
 }
 
 #[tokio::test]
-async fn anyone_can_star_a_sticker_for_the_whole_server() {
-    let app = chat_app().await;
-    let (alice, _) = register(&app, "alice").await;
-    let (bob, _) = register(&app, "bob").await;
-    let (_, sticker) = raw(
-        &app,
-        "POST",
-        "/api/stickers?name=wave",
-        Some(&alice),
-        png(10),
-    )
-    .await;
-    let id = sticker["id"].as_i64().unwrap();
-    assert_eq!(sticker["favorite"], false);
-    let star = |token: String, id: i64, on: bool| {
-        let app = app.clone();
-        async move {
-            call(
-                &app,
-                "PUT",
-                &format!("/api/stickers/{id}/favorite"),
-                Some(&token),
-                Some(serde_json::json!({ "on": on })),
-            )
-            .await
-            .0
-        }
-    };
-    assert_eq!(star(bob.clone(), id, true).await, StatusCode::OK);
-    assert_eq!(star(bob.clone(), id, true).await, StatusCode::OK);
-    let (_, list) = call(&app, "GET", "/api/stickers", Some(&alice), None).await;
-    assert_eq!(list["stickers"][0]["favorite"], true, "everyone sees it");
-    assert_eq!(star(alice.clone(), id, false).await, StatusCode::OK);
-    let (_, list) = call(&app, "GET", "/api/stickers", Some(&bob), None).await;
-    assert_eq!(list["stickers"][0]["favorite"], false);
-    assert_eq!(star(bob.clone(), 9999, true).await, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn favorite_gifs_have_their_own_list() {
-    let app = chat_app().await;
-    let (alice, _) = register(&app, "alice").await;
-    let (bob, _) = register(&app, "bob").await;
-    let (_, up) = raw(&app, "POST", "/api/media", Some(&alice), gif()).await;
-    let media = up["id"].as_str().unwrap().to_string();
-    let (_, none) = call(&app, "GET", "/api/gifs/favorites", Some(&bob), None).await;
-    assert!(none["gifs"].as_array().unwrap().is_empty());
-    let (status, _) = call(
-        &app,
-        "POST",
-        "/api/gifs/favorites",
-        Some(&alice),
-        Some(serde_json::json!({ "mediaId": media })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, list) = call(&app, "GET", "/api/gifs/favorites", Some(&bob), None).await;
-    let gifs = list["gifs"].as_array().unwrap();
-    assert_eq!(gifs.len(), 1, "everyone sees a favorite");
-    assert_eq!(gifs[0]["mediaId"], media);
-    assert_eq!(gifs[0]["favorite"], true);
-    assert_eq!(gifs[0]["by"], "alice");
-}
-
-#[tokio::test]
 async fn emoji_have_one_name_each_and_only_their_maker_or_an_admin_removes_them() {
     let app = chat_app().await;
     let (admin, _) = register(&app, "admin").await;
@@ -1383,7 +1257,7 @@ async fn emoji_have_one_name_each_and_only_their_maker_or_an_admin_removes_them(
     assert_eq!(list["emojis"].as_array().unwrap().len(), 1);
 }
 
-/// Knowing a file's id is not enough to open it, post it again, react with it or make it a favorite.
+/// Knowing a file's id is not enough to open it, post it again, or react with it.
 #[tokio::test]
 async fn files_open_only_for_those_who_can_see_where_they_are() {
     use serde_json::{Value, json};
@@ -1434,10 +1308,6 @@ async fn files_open_only_for_those_who_can_see_where_they_are() {
     let (_, hers) = ask("POST", format!("/api/channels/{general}/messages"), &eve, json!({ "content": "hi" })).await;
     let react = |who: &str, message: &Value, id: &str| ask("PUT", format!("/api/messages/{message}/reaction"), who, json!({ "emoji": format!("gif:{id}"), "on": true }));
     assert_eq!(react(&eve, &hers["id"], &secret).await.0, StatusCode::BAD_REQUEST);
-    for who in [&eve, &cat] {
-        // Cat can see it, but that would show it to everyone by accident
-        assert_eq!(ask("POST", "/api/gifs/favorites".into(), who, json!({ "mediaId": secret })).await.0, StatusCode::BAD_REQUEST);
-    }
     assert_eq!(open(secret.clone()).await, [false, true, true, false]);
 
     // Deleting the message closes it again, and showing it to everyone opens it to everyone
