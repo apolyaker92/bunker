@@ -24,7 +24,8 @@ Use `--workspace` when you build or test. Building one crate at a time makes Car
 cargo test --workspace
 ```
 
-This needs nothing else. The client's tests start a real server and use the real interface.
+This needs nothing else. The client's tests start a real server and use the real interface. GitHub runs them
+for every push to `main` and every pull request.
 
 Real calls need LiveKit. Start it with `livekit-server --config deploy/livekit.dev.yaml`, whose key is public, so never
 use that file for a real server. The tests open the microphone for a moment, alone in a room.

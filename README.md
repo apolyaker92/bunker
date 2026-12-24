@@ -1,5 +1,7 @@
 # Bunker
 
+[![Tests](https://github.com/apolyaker92/bunker/actions/workflows/tests.yml/badge.svg)](https://github.com/apolyaker92/bunker/actions/workflows/tests.yml)
+
 A chat app you host yourself: channels, direct messages, calls and screen sharing for a group of friends. The server
 and the desktop client are both written in Rust.
 
