@@ -163,6 +163,8 @@ enum Message {
 }
 
 const LOG: &str = "log";
+/// The height of the two bars at the bottom, so that what is above them lines up.
+const BOTTOM: f32 = 72.;
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -782,24 +784,42 @@ impl App {
         }
         add("Direct messages", &|c| c.dm);
 
-        let rooms = h.channels.iter().filter(|c| c.kind == "voice").map(|c| {
-            let ours = self.call.as_ref().is_some_and(|call| call.channel == c.id);
-            let there: Vec<_> = h.users.iter().filter(|u| h.voice.get(&u.id) == Some(&c.id)).collect();
-            let mut room = column![wide(c.name.to_uppercase(), 23., Color::WHITE)].spacing(12);
-            if !there.is_empty() {
-                room = room.push(Row::with_children(there.into_iter().take(5).map(|u| h.face(u, 34.))).spacing(6));
+        let rooms: Vec<_> = h.channels.iter().filter(|c| c.kind == "voice").collect();
+        let there = |c: &Channel| h.users.iter().filter(|u| h.voice.get(&u.id) == Some(&c.id)).collect::<Vec<_>>();
+        let ours = |c: &Channel| self.call.as_ref().is_some_and(|call| call.channel == c.id);
+        let rooms: Option<Element<'a, Message>> = match rooms.as_slice() {
+            [] => None,
+            [c] => {
+                let mut room = column![wide(c.name.to_uppercase(), 23., Color::WHITE).wrapping(text::Wrapping::None)].spacing(12);
+                let there = there(c);
+                if !there.is_empty() {
+                    room = room.push(Row::with_children(there.into_iter().take(5).map(|u| h.face(u, 34.))).spacing(6));
+                }
+                room = room.push(cut_button(if ours(c) { "Return to call" } else { "Join call" }, 180., BONE, Message::Join(c.id)));
+                Some(under(Art::Crosses(3, 0), container(room).width(Fill).padding([16, 20])))
             }
-            room.push(cut_button(if ours { "Return to call" } else { "Join call" }, 180., BONE, Message::Join(c.id))).into()
-        });
-        let rooms = container(Column::with_children(rooms).spacing(22)).width(Fill).padding([16, 20]);
+            // One line each: the name, who is there, and a click to join
+            many => {
+                let lines = many.iter().map(|c| {
+                    let (there, ours) = (there(c), ours(c));
+                    let name = container(wide(c.name.to_uppercase(), 17., Color::WHITE).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+                    let more = (there.len() > 3).then(|| mono(format!("+{}", there.len() - 3), 14., Color::WHITE));
+                    let faces = Row::with_children(there.iter().take(3).map(|u| h.face(u, 24.))).push(more).spacing(4).align_y(Center);
+                    let b = plain(row![name, faces].spacing(8).align_y(Center).height(24)).width(Fill).padding([10, 20]).on_press(Message::Join(c.id));
+                    if ours { under(Art::Label { light: false }, b) } else { b.into() }
+                });
+                let head = container(mono("Voice", 14., Color::WHITE)).padding(iced::Padding { top: 14., right: 20., bottom: 6., left: 20. });
+                Some(scrollable(column![head].extend(lines).padding(iced::Padding { bottom: 8., ..iced::Padding::ZERO })).into())
+            }
+        };
         let me = h.user(h.s.me);
-        let mut own = row![].spacing(12).align_y(Center).padding([12, 20]).height(58);
+        let mut own = row![].spacing(12).align_y(Center).padding([12, 20]).height(BOTTOM);
         if let Some(u) = me {
             own = own.push(h.face(u, 34.)).push(text(&u.display_name).font(bold()).color(BONE).shaping(Shaping::Advanced));
         }
         column![
             scrollable(Column::with_children(list).width(Fill)).height(Fill),
-            fill(VIOLET, under(Art::Crosses(3, 0), scrollable(rooms))).height(iced::Shrink).max_height(300),
+            rooms.map(|r| fill(VIOLET, r).height(iced::Shrink).max_height(300)),
             own,
         ]
         .width(272)
@@ -860,9 +880,11 @@ impl App {
         ]
         .spacing(16)
         .align_y(Center)
-        .padding(iced::Padding { top: 14., right: 14., bottom: 14., left: 28. });
-        let poster = canvas(Art::Poster(name.to_owned())).width(Fill).height(148);
-        column![poster, fill(self.paper(), middle), write].into()
+        .height(BOTTOM)
+        .padding(iced::Padding { top: 0., right: 14., bottom: 0., left: 28. });
+        let topic = container(text(&c.topic).size(15).color(self.faint()).shaping(Shaping::Advanced).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+        let head = row![wide(name.to_uppercase(), 20., self.ink()).wrapping(text::Wrapping::None), topic].spacing(16).align_y(Center).height(50).padding([0, 28]);
+        column![fill(self.paper(), column![head, rule(Fill, iced::Length::Fixed(2.)), middle]), write].into()
     }
 
     fn message<'a>(&'a self, h: &'a Home, m: &'a Msg, at: DateTime<Local>) -> Element<'a, Message> {
@@ -948,7 +970,7 @@ impl App {
             (s, _) => s.to_owned(),
         };
         let name = h.channel(call.channel).map_or("", |c| h.name(c)).to_uppercase();
-        let head = row![container(wide(name, 64., Color::WHITE).wrapping(text::Wrapping::None)).width(Fill).clip(true), mono(count, 14., Color::WHITE)].spacing(20).align_y(iced::Bottom);
+        let head = row![container(wide(name, 20., Color::WHITE).wrapping(text::Wrapping::None)).width(Fill).clip(true), mono(count, 14., Color::WHITE)].spacing(20).align_y(Center).height(50);
         let ctl = |s, on: bool, m| {
             let (bg, fg) = if on { (BONE, BLACK) } else { (BLACK, BONE) };
             solid(s, bg, fg, m)
@@ -960,8 +982,8 @@ impl App {
             solid("Leave", ORANGE, BLACK, Message::Leave),
         ]
         .spacing(1)
-        .height(64);
-        let body = column![head, stage].spacing(18).padding([20, 28]);
+        .height(BOTTOM);
+        let body = column![head, stage].padding(iced::Padding { top: 0., right: 28., bottom: 20., left: 28. });
         column![fill(VIOLET, stack![canvas(Art::Crosses(0, 2)).width(Fill).height(Fill), body]), controls].into()
     }
 
@@ -983,7 +1005,7 @@ impl App {
         if let Some(why) = &g.why {
             foot = foot.push(text(why).font(bold()).color(ORANGE));
         }
-        fill(BLACK, column![canvas(Art::SignIn("Hello there".into())).width(Fill).height(Fill), column![who, foot].spacing(18).padding([24, 40])]).into()
+        fill(BLACK, column![canvas(Art::SignIn("Hello there")).width(Fill).height(Fill), column![who, foot].spacing(18).padding([24, 40])]).into()
     }
 }
 

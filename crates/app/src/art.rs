@@ -53,14 +53,6 @@ fn halftone(f: &mut Frame, area: Size, cell: f32, dark: impl Fn(f32, f32) -> f32
     f.fill(&dots, BLACK);
 }
 
-fn slope(seed: f32, x: f32, y: f32) -> f32 {
-    let ridge = 0.5 + 0.2 * (x * 5. + seed).sin() + 0.09 * (x * 13. + seed * 2.).sin() + 0.04 * (x * 31. + seed * 3.).sin();
-    let t = ridge - (1. - x) * 0.55;
-    let sky = if y < t { ((t - y) * 5.).min(1.) * if x > 0.45 { 1. } else { 0.2 } } else { 0. };
-    let snow = if y > t { (0.55 - (y - t) * 1.5).max(0.) * x * x * (0.7 + 0.5 * (x * 18. - y * 26. + seed).sin()) } else { 0. };
-    sky + snow
-}
-
 fn bust(light: f32, stretch: f32, x: f32, y: f32) -> f32 {
     let x = (x - 0.5) * stretch + 0.5;
     if ((x - 0.5) / 0.2).hypot((y - 0.4) / 0.25) < 1. {
@@ -82,10 +74,8 @@ pub fn person(name: &str) -> (Color, f32) {
 /// Still artwork. It is drawn once and kept until its size or content changes.
 #[derive(Clone, Debug, Hash)]
 pub enum Art {
-    /// The orange header with the channel's name.
-    Poster(String),
-    /// The sign-in screen with the server's name.
-    SignIn(String),
+    /// The sign-in screen's words, in letters A to Z.
+    SignIn(&'static str),
     Face(String),
     Tile { name: String, talking: bool },
     /// Registration crosses, starting at this column and row so they stay off text.
@@ -121,13 +111,6 @@ impl Art {
         let s = f.size();
         let all = |f: &mut Frame, c| f.fill_rectangle(Point::ORIGIN, s, c);
         match self {
-            Art::Poster(name) => {
-                all(f, ORANGE);
-                let end = word(f, name, Point::new(28., 26.), Size::new(s.width - 56., 96.), false) / s.width;
-                let seed = name.chars().count() as f32 * 1.7;
-                // The ink thins out over the name so it stays readable
-                halftone(f, s, 6., |x, y| slope(seed, x, y) * (0.22 + 0.78 * ((x - end + 0.06) * 9.).clamp(0., 1.)));
-            }
             Art::SignIn(name) => {
                 all(f, ORANGE);
                 let words: Vec<_> = name.split_whitespace().collect();
@@ -135,7 +118,7 @@ impl Art {
                 let line = s.height * 0.72 / words.len() as f32;
                 for (i, w) in words.iter().enumerate() {
                     let y = s.height * 0.22 + line * i as f32;
-                    word(f, w, Point::new(side, y), Size::new(s.width - side * 2., line * 0.965), true);
+                    word(f, w, Point::new(side, y), Size::new(s.width - side * 2., line * 0.965));
                 }
                 halftone(f, s, 8., |x, y| {
                     let t = 0.05 + 0.3 * x.powf(2.2) - 0.05 * (x * 9.).sin();
@@ -185,27 +168,11 @@ impl Art {
     }
 }
 
-/// Draws a name in block letters inside `room` and returns where it ends. `stretch` fills the room
-/// exactly. Names with characters we have no block letter for use the wide font instead.
-fn word(f: &mut Frame, name: &str, at: Point, room: Size, stretch: bool) -> f32 {
-    let Some(w) = glyphs::width(name) else {
-        let size = (room.height * 0.8).min(room.width / name.chars().count().max(1) as f32 / 0.85);
-        f.fill_text(canvas::Text {
-            content: name.to_uppercase(),
-            position: Point::new(at.x, at.y + room.height / 2.),
-            color: BONE,
-            size: Pixels(size),
-            font: WIDE,
-            align_y: alignment::Vertical::Center,
-            shaping: iced::widget::text::Shaping::Advanced,
-            ..Default::default()
-        });
-        return at.x + name.chars().count() as f32 * size * 0.85;
-    };
-    let (sx, sy) = if stretch { (room.width / w, room.height / 160.) } else { let k = (room.height / 160.).min(room.width / w); (k, k) };
-    let shape = Path::new(|b| glyphs::draw(b, name, at, sx, sy));
+/// Draws a word in block letters that fill `room` exactly.
+fn word(f: &mut Frame, name: &str, at: Point, room: Size) {
+    let w = glyphs::width(name).expect("a block letter for every character");
+    let shape = Path::new(|b| glyphs::draw(b, name, at, room.width / w, room.height / 160.));
     f.fill(&shape, Fill { rule: Rule::EvenOdd, ..Fill::from(BONE) });
-    at.x + w * sx
 }
 
 /// A button with two cut corners.

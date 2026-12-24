@@ -297,6 +297,23 @@ fn call_controls_work_by_clicking() {
 }
 
 #[test]
+fn with_several_voice_channels_each_is_a_line_to_click() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let s = ann.home().s.clone();
+    let new = s.request(reqwest::Method::POST, "channels").json(&serde_json::json!({ "name": "workshop", "kind": "voice" }));
+    assert!(rt.block_on(async { new.send().await }).unwrap().status().is_success());
+    let rooms = |a: &App| a.home.as_ref().unwrap().channels.iter().filter(|c| c.kind == "voice").map(|c| c.id).collect::<Vec<_>>();
+    ann.until("the new channel shows", |a| rooms(a).len() == 2);
+    for (i, name) in ["WORKSHOP", "LOUNGE"].into_iter().enumerate() {
+        // The second click moves from one call to the other
+        ann.does(Message::BackToChat);
+        ann.click(name);
+        assert_eq!(ann.app.call.as_ref().unwrap().channel, rooms(&ann.app)[1 - i]);
+    }
+}
+
+#[test]
 fn pictures_are_unpacked_and_shrunk() {
     let mut file = std::io::Cursor::new(vec![]);
     ::image::RgbImage::new(2000, 500).write_to(&mut file, ::image::ImageFormat::Png).unwrap();

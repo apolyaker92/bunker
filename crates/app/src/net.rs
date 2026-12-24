@@ -65,6 +65,8 @@ pub struct Channel {
     #[serde(default)]
     pub server_id: Option<i64>,
     pub name: String,
+    #[serde(default)]
+    pub topic: String,
     pub kind: String,
     #[serde(default)]
     pub dm: bool,
