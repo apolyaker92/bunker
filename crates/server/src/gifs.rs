@@ -28,31 +28,14 @@ use crate::{
 
 const RESULTS: usize = 24;
 
-/// Giphy keys in the order to try them: `GIPHY_API_KEYS` (several, separated by
-/// commas or spaces) and/or `GIPHY_API_KEY`.
-fn keys() -> Vec<String> {
-    let mut all: Vec<String> = Vec::new();
-    for name in ["GIPHY_API_KEYS", "GIPHY_API_KEY"] {
-        let Ok(value) = std::env::var(name) else {
-            continue;
-        };
-        for key in value.split(|c: char| c == ',' || c.is_whitespace()) {
-            let key = key.trim();
-            if !key.is_empty() && !all.iter().any(|known| known == key) {
-                all.push(key.to_owned());
-            }
-        }
-    }
-    all
-}
-
 /// A free Giphy key allows about 100 searches an hour. A key that has been told
 /// "too many" (or refused) rests for an hour while the next key is used.
 const REST: Duration = Duration::from_secs(60 * 60);
 
 pub(crate) struct GiphyConfig {
     base: String,
-    keys: Vec<String>,
+    /// In the order to try them.
+    keys: Mutex<Vec<String>>,
     resting: Mutex<HashMap<String, Instant>>,
 }
 
@@ -66,28 +49,25 @@ impl GiphyConfig {
     pub(crate) fn new(base: String, keys: Vec<String>) -> Self {
         Self {
             base,
-            keys,
+            keys: Mutex::new(keys),
             resting: Mutex::default(),
         }
     }
 
-    pub(crate) fn from_env() -> Self {
-        Self::new(
-            std::env::var("GIPHY_API_BASE").unwrap_or_else(|_| "https://api.giphy.com".into()),
-            keys(),
-        )
+    pub(crate) fn set_keys(&self, keys: Vec<String>) {
+        *self.keys.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.keys.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn usable_keys(&self) -> Vec<String> {
         let Ok(mut resting) = self.resting.lock() else {
-            return self.keys.clone();
+            return self.keys();
         };
         resting.retain(|_, until| *until > Instant::now());
-        self.keys
-            .iter()
-            .filter(|key| !resting.contains_key(*key))
-            .cloned()
-            .collect()
+        self.keys().into_iter().filter(|key| !resting.contains_key(key)).collect()
     }
 
     fn rest_key(&self, key: &str) {
@@ -153,7 +133,7 @@ pub async fn config(
     _user: AuthUser,
 ) -> ApiResult<Value> {
     Ok(Json(
-        json!({ "search": !giphy.keys.is_empty(), "provider": "giphy" }),
+        json!({ "search": !giphy.keys().is_empty(), "provider": "giphy" }),
     ))
 }
 
@@ -355,7 +335,7 @@ pub async fn search(
     Query(query): Query<SearchQuery>,
 ) -> ApiResult<Value> {
     let chat = chat(&state);
-    if giphy.keys.is_empty() {
+    if giphy.keys().is_empty() {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "GIF search is not set up. An admin adds a Giphy key to the server.",

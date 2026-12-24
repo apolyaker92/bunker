@@ -197,7 +197,7 @@ impl<M: Clone> canvas::Program<M> for CutButton<M> {
 
     fn draw(&self, over: &bool, r: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let mut f = Frame::new(r, bounds.size());
-        let hover = if self.color == BONE { ORANGE } else { BONE };
+        let hover = if self.color == BONE { ORANGE } else { STONE };
         f.fill(&cut(Point::ORIGIN, f.size(), [12., 0., 12., 0.]), if *over { hover } else { self.color });
         f.fill_text(canvas::Text {
             content: self.label.into(),

@@ -1,9 +1,9 @@
 //! The desktop client.
 //!
-//! `chat-app`                           opens the window
-//! `chat-app --server <address> --user <name>`   fills in the sign-in screen
-//! `chat-app --shot <view> <png>`       saves a picture of a view (signin, register, chat, dark, call, share)
-//! `chat-app --guest <seconds> [share]` joins the first voice channel without a window, sending a tone;
+//! `bunker`                             opens the window
+//! `bunker --server <address> --user <name>`   fills in the sign-in screen
+//! `bunker --shot <view> <png>`         saves a picture of a view (signin, register, chat, dark, desk, call, share)
+//! `bunker --guest <seconds> [share]`   joins the first voice channel without a window, sending a tone;
 //!                                      `share` adds moving test frames
 //!
 //! `--silent` sends a tone instead of the microphone and plays nothing. `--shot` and `--guest` always do that.
@@ -11,6 +11,7 @@
 
 mod art;
 mod glyphs;
+mod desk;
 mod net;
 mod video;
 mod voice;
@@ -18,9 +19,9 @@ mod voice;
 use art::{Art, BLACK, BONE, CutButton, MONO, ORANGE, STONE, TEXT, VIOLET, WIDE};
 use chrono::{DateTime, Local, NaiveDate};
 use iced::widget::text::Shaping;
-use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container, hover, image, operation, row, scrollable, space, stack, text, text_editor, text_input};
+use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container, hover, image, operation, row, scrollable, space, stack, text, text_editor, text_input, tooltip};
 use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, event, keyboard, task, window};
-use net::{Answer, Attached, Channel, Fail, Group, Line, Live, Msg, Page, Pass, Post, Session, Step, User};
+use net::{Answer, Attached, Channel, Emoji, Fail, Gif, Gifs, Group, Line, Live, Msg, Page, Pass, Post, Session, Step, User};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +33,8 @@ use voice::{Audio, Command, Event, Person, Pick};
 enum View {
     Chat,
     Call,
+    /// The dashboard, for admins.
+    Desk,
 }
 
 struct App {
@@ -49,6 +52,9 @@ struct App {
     muted: bool,
     audio: Audio,
     feed: Arc<Feed>,
+    started: Instant,
+    /// The window is the one in use. Pictures only move then.
+    focused: bool,
     /// `--shot`: the view and the file.
     shot: Option<(String, String)>,
 }
@@ -91,6 +97,35 @@ struct Home {
     moved: u32,
     /// Pictures by their address on the server. `None` while one is on its way, or could not be had.
     pictures: HashMap<String, Option<Picture>>,
+    /// Something on screen moves.
+    moving: bool,
+    emojis: Vec<Emoji>,
+    panel: Option<Panel>,
+    search: Search,
+    desk: desk::Desk,
+}
+
+/// What is open above the place to write.
+enum Panel {
+    Emoji,
+    /// Choosing which emoji to take away.
+    Removing,
+    /// Naming a new emoji.
+    Naming { picture: Vec<u8>, shown: Picture, name: String, busy: bool },
+    Gifs,
+}
+
+/// Looking for a GIF.
+#[derive(Default)]
+struct Search {
+    /// This server can search Giphy. Unknown until it is asked.
+    can: Option<bool>,
+    words: String,
+    /// Counts changes, so that late answers are ignored.
+    turn: u32,
+    found: Vec<Gif>,
+    next: Option<i64>,
+    loading: bool,
 }
 
 /// What is being written in a channel.
@@ -137,9 +172,28 @@ struct Log {
 
 #[derive(Clone, Debug)]
 struct Picture {
-    handle: image::Handle,
+    /// What it shows and until when, in milliseconds from its start. A still one has one frame.
+    frames: Vec<(image::Handle, u32)>,
     w: f32,
     h: f32,
+}
+
+impl Picture {
+    fn moves(&self) -> bool {
+        self.frames.len() > 1
+    }
+    fn still(&self) -> image::Handle {
+        self.frames[0].0.clone()
+    }
+    /// What it shows this long after the app started.
+    fn at(&self, t: Duration) -> image::Handle {
+        let all = self.frames.last().map_or(1, |f| f.1.max(1));
+        let t = (t.as_millis() % u128::from(all)) as u32;
+        self.frames.iter().find(|f| t < f.1).unwrap_or(&self.frames[0]).0.clone()
+    }
+    fn bytes(&self) -> usize {
+        self.frames.len() * (self.w * self.h) as usize * 4
+    }
 }
 
 struct Call {
@@ -198,6 +252,27 @@ enum Message {
     SaveAs(net::File),
     Save(net::File, Option<PathBuf>),
     Stop(u32),
+    // Emoji and GIFs
+    Emojis(Answer<Vec<Emoji>>),
+    ShowEmoji,
+    ShowGifs,
+    ClosePanel,
+    Insert(String),
+    AddEmoji,
+    NewEmoji(Option<PathBuf>),
+    Named(Result<(Vec<u8>, Picture, String), String>),
+    EmojiName(String),
+    MakeEmoji,
+    MadeEmoji(Answer<Emoji>),
+    Removing,
+    RemoveEmoji(i64),
+    CanSearch(Answer<bool>),
+    GifWords(String),
+    FindGifs(u32),
+    MoreGifs,
+    FoundGifs(u32, bool, Answer<Gifs>),
+    SendGif(Gif),
+    Focused(bool),
     React(i64, String, bool),
     Vote(i64, usize, bool),
     Direct(i64),
@@ -215,6 +290,7 @@ enum Message {
     BackToChat,
     Dark,
     People,
+    Desk(desk::Act),
     CloseNote,
     Tab(bool),
     Frame,
@@ -229,6 +305,8 @@ const BOTTOM: f32 = 72.;
 const WRITE: &str = "write";
 /// How many files go at a time. The server takes ten messages in ten seconds.
 const FILES: usize = 10;
+/// Pictures together take no more memory than about this. Past it, new GIFs stand still.
+const MEMORY: usize = 384 << 20;
 const EMOJI: [&str; 24] = [
     "👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🎉", "🔥", "👀", "🙏", "👏", "💯", "✅", "❌", "🤔", "😎", "😭", "💀", "🫡", "🤝", "🚀", "👋", "✨",
 ];
@@ -264,6 +342,8 @@ impl App {
             muted: false,
             audio: if silent || shot.is_some() { Audio::Silent } else { Audio::Devices },
             feed: Arc::default(),
+            started: Instant::now(),
+            focused: true,
             shot,
         };
         let task = match app.shot.as_ref().map(|s| s.0.as_str()) {
@@ -371,6 +451,11 @@ impl App {
                     moves: BTreeMap::new(),
                     moved: 0,
                     pictures: HashMap::new(),
+                    moving: false,
+                    emojis: vec![],
+                    panel: None,
+                    search: Search::default(),
+                    desk: Default::default(),
                 });
                 // The rest is asked for once the live connection is up, so nothing falls in between
                 return Task::run(news, move |n| Message::For(visit, Box::new(Message::Live(n))));
@@ -388,10 +473,18 @@ impl App {
                 }
             }
             Message::Dark => self.dark = !self.dark,
-            Message::People => self.people = !self.people,
+            Message::People => {
+                // The list is next to the chat
+                self.people = !self.people || self.view == View::Desk;
+                if self.view == View::Desk {
+                    return self.update(Message::BackToChat);
+                }
+            }
+            Message::Desk(m) => return self.desk(m),
             Message::CloseNote => self.note = None,
             Message::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
             Message::Frame => {}
+            Message::Focused(on) => self.focused = on,
             Message::Capture => return window::latest().and_then(window::screenshot).map(Message::Captured),
             Message::Captured(shot) => {
                 if let Some((_, path)) = &self.shot {
@@ -467,8 +560,126 @@ impl App {
                 }
             },
             Message::Stop(key) => drop(h.moves.remove(&key)),
-            Message::Picture(path, p) => {
+            Message::Picture(path, mut p) => {
+                if let Some(p) = p.as_mut().filter(|p| p.moves()) {
+                    let taken: usize = h.pictures.values().flatten().map(Picture::bytes).sum();
+                    if taken + p.bytes() > MEMORY {
+                        p.frames.truncate(1);
+                    }
+                }
                 h.pictures.insert(path, p);
+                h.moving = h.moves();
+            }
+            Message::Emojis(Ok(all)) => {
+                h.emojis = all;
+                return self.pictures();
+            }
+            Message::ShowEmoji => h.panel = if matches!(h.panel, Some(Panel::Emoji)) { None } else { Some(Panel::Emoji) },
+            Message::Removing => h.panel = Some(if matches!(h.panel, Some(Panel::Removing)) { Panel::Emoji } else { Panel::Removing }),
+            Message::ClosePanel => {
+                h.panel = None;
+                return Task::batch([self.pictures(), operation::focus(WRITE)]);
+            }
+            Message::Insert(what) => {
+                let paste = text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(what)));
+                return Task::batch([self.update(Message::Write(paste)), operation::focus(WRITE)]);
+            }
+            Message::AddEmoji => {
+                let pick = rfd::AsyncFileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file();
+                return self.ask(pick, |f| Message::NewEmoji(f.map(|f| f.path().to_owned())));
+            }
+            Message::NewEmoji(Some(path)) => {
+                let work = tokio::task::spawn_blocking(move || new_emoji(&path));
+                return self.ask(work, |a| Message::Named(a.unwrap_or_else(|_| Err("Can't read that picture.".into()))));
+            }
+            Message::Named(Ok((picture, shown, name))) => {
+                h.panel = Some(Panel::Naming { picture, shown, name, busy: false });
+                return operation::focus("emoji-name");
+            }
+            Message::Named(Err(why)) => self.note = Some(why),
+            Message::EmojiName(new) => {
+                if let Some(Panel::Naming { name, .. }) = &mut h.panel {
+                    *name = emoji_name(&new);
+                }
+            }
+            Message::MakeEmoji => {
+                let Some(Panel::Naming { picture, name, busy, .. }) = &mut h.panel else { return Task::none() };
+                if name.len() < 2 {
+                    self.note = Some("An emoji's name has at least 2 letters.".into());
+                } else if !std::mem::replace(busy, true) {
+                    let work = h.s.clone().make_emoji(name.clone(), picture.clone());
+                    return self.ask(work, Message::MadeEmoji);
+                }
+            }
+            Message::MadeEmoji(Ok(e)) => {
+                if let Some(Panel::Naming { .. }) = h.panel {
+                    h.panel = Some(Panel::Emoji);
+                }
+                h.know(e);
+                return self.pictures();
+            }
+            Message::MadeEmoji(Err(f)) => {
+                if let Some(Panel::Naming { busy, .. }) = &mut h.panel {
+                    *busy = false;
+                }
+                self.fail(f);
+            }
+            Message::RemoveEmoji(id) => {
+                let s = h.s.clone();
+                return self.ask(s.remove_emoji(id), Message::Done);
+            }
+            Message::ShowGifs => {
+                if matches!(h.panel, Some(Panel::Gifs)) {
+                    return self.update(Message::ClosePanel);
+                }
+                h.panel = Some(Panel::Gifs);
+                h.search = Search { can: h.search.can, turn: h.search.turn + 1, ..Default::default() };
+                let (turn, s) = (h.search.turn, h.s.clone());
+                // Asked every time, so that a key added to the server is noticed
+                return Task::batch([self.update(Message::FindGifs(turn)), self.ask(s.can_search(), Message::CanSearch), operation::focus("gif-words")]);
+            }
+            Message::CanSearch(Ok(can)) => h.search.can = Some(can),
+            Message::GifWords(words) => {
+                h.search.words = words;
+                h.search.turn += 1;
+                let turn = h.search.turn;
+                // Waits for a pause in the typing
+                return self.ask(tokio::time::sleep(Duration::from_millis(400)), move |()| Message::FindGifs(turn));
+            }
+            Message::FindGifs(turn) if turn == h.search.turn => {
+                h.search.loading = true;
+                let (s, words) = (h.s.clone(), h.search.words.trim().to_owned());
+                return self.ask(s.gifs(words, None), move |a| Message::FoundGifs(turn, false, a));
+            }
+            Message::MoreGifs => {
+                let (turn, s, words) = (h.search.turn, h.s.clone(), h.search.words.trim().to_owned());
+                if let Some(next) = h.search.next.take() {
+                    h.search.loading = true;
+                    return self.ask(s.gifs(words, Some(next)), move |a| Message::FoundGifs(turn, true, a));
+                }
+            }
+            Message::FoundGifs(turn, more, answer) if turn == h.search.turn => {
+                h.search.loading = false;
+                match answer {
+                    Ok(page) => {
+                        if !more {
+                            h.search.found.clear();
+                        }
+                        h.search.found.extend(page.gifs);
+                        h.search.next = page.next;
+                        return self.pictures();
+                    }
+                    Err(f) => self.fail(f),
+                }
+            }
+            Message::SendGif(gif) => {
+                let Some(id) = h.now else { return Task::none() };
+                h.panel = None;
+                // Text that was being written stays there
+                let reply = h.drafts.get_mut(&id).and_then(|d| d.reply.take());
+                let steps = h.s.clone().say(id, Post { reply, gif: Some(gif), ..Default::default() });
+                let snap = operation::snap_to(LOG, scrollable::RelativeOffset::START);
+                return Task::batch([snap, self.follow(id, Some("Sending a GIF".into()), 0, steps), operation::focus(WRITE)]);
             }
             Message::Open(id) => {
                 h.now = Some(id);
@@ -517,13 +728,14 @@ impl App {
                     return Task::none();
                 }
                 let d = h.drafts.remove(&id).unwrap_or_default();
+                h.panel = None;
                 let label = match d.files.as_slice() {
                     [] => None,
                     [f] => Some(format!("Sending {}", f.name)),
                     many => Some(format!("Sending {} files", many.len())),
                 };
                 let size = d.files.iter().map(|f| f.size).sum();
-                let steps = h.s.clone().say(id, Post { text, reply: d.reply, files: d.files });
+                let steps = h.s.clone().say(id, Post { text, reply: d.reply, files: d.files, gif: None });
                 let snap = operation::snap_to(LOG, scrollable::RelativeOffset::START);
                 return Task::batch([snap, self.follow(id, label, size, steps)]);
             }
@@ -551,6 +763,7 @@ impl App {
             Message::Edited(id, Ok(())) => {
                 h.editing.take_if(|e| e.id == id);
             }
+            Message::Never if h.panel.is_some() => return self.update(Message::ClosePanel),
             Message::Never => {
                 if let Some(now) = h.now
                     && h.editing.take_if(|e| e.channel == now).is_none()
@@ -648,7 +861,7 @@ impl App {
                     (log.fresh, log.loading) = (false, false);
                 }
                 let s = h.s.clone();
-                let all = Task::batch([self.ask(s.clone().users(), Message::Users), self.ask(s.channels(), Message::Channels)]);
+                let all = Task::batch([self.ask(s.clone().users(), Message::Users), self.ask(s.clone().emojis(), Message::Emojis), self.ask(s.channels(), Message::Channels)]);
                 // Not in a call says nothing: another window of ours may be in one
                 if self.call.is_some() {
                     self.report();
@@ -724,6 +937,11 @@ impl App {
                     u.role = role.unwrap_or(std::mem::take(&mut u.role));
                 }
             }
+            Live::Emoji { emoji } => {
+                h.know(emoji);
+                return self.pictures();
+            }
+            Live::EmojiDelete { id } => h.emojis.retain(|e| e.id != id),
             Live::Voice(v) => match v.channel_id {
                 Some(c) => drop(h.voice.insert(v.user_id, c)),
                 None => drop(h.voice.remove(&v.user_id)),
@@ -780,16 +998,11 @@ impl App {
     /// Fetches the pictures that what is on screen needs, a few at a time.
     fn pictures(&mut self) -> Task<Message> {
         let Some(h) = &mut self.home else { return Task::none() };
-        let mut need: HashSet<String> = h.users.iter().filter_map(face_path).collect();
-        if let Some(log) = h.now.and_then(|id| h.logs.get(&id)) {
-            for m in log.msgs.values() {
-                need.extend(face_path(&m.author));
-                need.extend(shown_picture(m));
-                need.extend(m.reactions.iter().filter_map(|r| reaction_picture(&r.emoji)));
-            }
-        }
+        let mut need = h.needed();
+        h.moving = h.moves();
         // Pictures take a lot of memory, so the ones from other channels go at some point
-        if h.pictures.len() > 300 {
+        if h.pictures.len() > 300 || h.pictures.values().flatten().map(Picture::bytes).sum::<usize>() > MEMORY / 2 {
+            let need: HashSet<_> = need.iter().collect();
             h.pictures.retain(|path, _| need.contains(path));
         }
         need.retain(|path| !h.pictures.contains_key(path));
@@ -807,7 +1020,7 @@ impl App {
                 (path, p.ok().flatten())
             }
         });
-        Task::run(all.buffer_unordered(4), move |(path, p)| Message::For(visit, Box::new(Message::Picture(path, p))))
+        Task::run(all.buffer_unordered(6), move |(path, p)| Message::For(visit, Box::new(Message::Picture(path, p))))
     }
 
     /// `--shot`: gets the wanted view ready once there is something to see.
@@ -819,6 +1032,7 @@ impl App {
                 (self.dark, self.people) = (true, true);
                 Task::none()
             }
+            ("desk", _) if self.view != View::Desk => self.update(Message::Desk(desk::Act::Go(desk::Tab::Overview))),
             ("call" | "share", Some(id)) if self.call.is_none() => self.update(Message::Join(id)),
             _ => Task::none(),
         };
@@ -927,11 +1141,19 @@ impl App {
         });
         let dropped = event::listen_with(|e, _, _| match e {
             iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Dropped(path)),
+            iced::Event::Window(window::Event::Focused) => Some(Message::Focused(true)),
+            iced::Event::Window(window::Event::Unfocused) => Some(Message::Focused(false)),
             _ => None,
         });
         // Redraw every frame only while video is on screen
         let video = self.view == View::Call && self.call.as_ref().is_some_and(|c| c.showing.is_some());
-        Subscription::batch([keys, dropped, if video { window::frames().map(|_| Message::Frame) } else { Subscription::none() }])
+        let moving = self.focused && self.view == View::Chat && self.home.as_ref().is_some_and(|h| h.moving);
+        let redraw = match (video, moving) {
+            (true, _) => window::frames().map(|_| Message::Frame),
+            (_, true) => iced::time::every(Duration::from_millis(50)).map(|_| Message::Frame),
+            _ => Subscription::none(),
+        };
+        Subscription::batch([keys, dropped, redraw])
     }
 
     // What it looks like
@@ -952,6 +1174,7 @@ impl App {
         let top = row![
             title.on_press(Message::BackToChat),
             space::horizontal(),
+            h.admin().then(|| bar("Dashboard", if self.view == View::Desk { ORANGE } else { BONE }, if self.view == View::Desk { Message::BackToChat } else { Message::Desk(desk::Act::Go(desk::Tab::Overview)) })),
             bar("People", if self.people { ORANGE } else { BONE }, Message::People),
             bar(if self.dark { "Light" } else { "Dark" }, BONE, Message::Dark),
             bar("Sign out", BONE, Message::SignOut),
@@ -959,6 +1182,7 @@ impl App {
         .height(48);
         let main = match &self.call {
             Some(c) if self.view == View::Call => self.call(h, c),
+            _ if self.view == View::Desk && h.admin() => self.desk_view(h),
             _ => self.chat(h),
         };
         let mut page = column![top];
@@ -1097,10 +1321,10 @@ impl App {
             Element::from(container(line.spacing(16).align_y(Center)).padding([5, 28]))
         };
         let words = |s: String| Element::from(text(s).size(15).color(STONE).shaping(Shaping::Advanced).wrapping(text::Wrapping::None));
-        let mut all = column![];
+        let mut all = column![h.panel.as_ref().map(|p| self.panel(h, p))];
         for (key, m) in &h.moves {
             let part = if m.size > 0 { (m.done as f32 / m.size as f32).min(1.) } else { 0. };
-            all = all.push(strip(words(format!("{}  {:.0}%", m.label, part * 100.)), "Stop", Message::Stop(*key)));
+            all = all.push(strip(words(if m.size > 0 { format!("{}  {:.0}%", m.label, part * 100.) } else { m.label.clone() }), "Stop", Message::Stop(*key)));
             let share = (part * 1000.) as u16;
             let line = |c: Color, k: u16| (k > 0).then(|| container(space()).width(iced::Length::FillPortion(k)).height(2).style(move |_| container::background(c)));
             all = all.push(row![line(ORANGE, share), line(Color::from_rgb8(0x33, 0x32, 0x2e), 1000 - share)].padding([0, 28]));
@@ -1122,7 +1346,7 @@ impl App {
             all = all.push(strip(words(format!("{}  {}", f.name, size(f.size))), "Remove", Message::Detach(i)));
         }
         let content = editing.map(|e| &e.text).or(draft.map(|d| &d.text)).unwrap_or(&h.blank);
-        let (empty, busy) = (content.is_empty(), editing.is_some() || draft.is_some_and(|d| d.reply.is_some()));
+        let (empty, busy) = (content.is_empty(), h.panel.is_some() || editing.is_some() || draft.is_some_and(|d| d.reply.is_some()));
         let input = text_editor(content)
             .placeholder(format!("Write to {}", h.name(c)))
             .on_action(Message::Write)
@@ -1146,8 +1370,110 @@ impl App {
             .style(|_, _| text_editor::Style { background: Color::TRANSPARENT.into(), border: Default::default(), placeholder: STONE, value: BONE, selection: VIOLET });
         let send = cut_button(if editing.is_some() { "Save" } else { "Send" }, 90., ORANGE, Message::Send);
         let attach = editing.is_none().then(|| plain(mono("Attach", 14., BONE)).padding([12, 0]).on_press(Message::Browse));
-        let line = row![input, attach, send].spacing(20).align_y(Center).padding(iced::Padding { top: 14., right: 14., bottom: 14., left: 28. });
+        let emoji = plain(mono("Emoji", 14., BONE)).padding([12, 0]).on_press(Message::ShowEmoji);
+        let gif = editing.is_none().then(|| plain(mono("GIF", 14., BONE)).padding([12, 0]).on_press(Message::ShowGifs));
+        let line = row![input, emoji, gif, attach, send].spacing(20).align_y(Center).padding(iced::Padding { top: 14., right: 14., bottom: 14., left: 28. });
         all.push(line).into()
+    }
+
+    /// Emoji and GIFs to choose from.
+    fn panel<'a>(&'a self, h: &'a Home, p: &'a Panel) -> Element<'a, Message> {
+        let link = |s: &'static str, m| Element::from(plain(mono(s, 14., BONE)).padding([6, 0]).on_press(m));
+        let say = |s: &'a str| text(s).size(15).color(STONE);
+        let field = |hint: &str, value: &str, id: &'static str, typed: fn(String) -> Message| text_input(hint, value).on_input(typed).id(id).size(17).padding([6, 0]).style(field);
+        let (head, body): (Element<'a, Message>, Element<'a, Message>) = match p {
+            Panel::Emoji => {
+                let made = h.emojis.iter().map(|e| {
+                    let name = format!(":{}:", e.name);
+                    let b = plain(self.emoji(h, e, 32.)).padding(6).on_press(Message::Insert(format!("{name} ")));
+                    hint(b, name)
+                });
+                let usual = EMOJI.iter().map(|e| plain(text(*e).size(26).shaping(Shaping::Advanced)).padding([5, 6]).on_press(Message::Insert(e.to_string())).into());
+                let removable = h.emojis.iter().any(|e| h.may_remove(e));
+                let head = row![say("Emoji").width(Fill), link("Add your own", Message::AddEmoji), removable.then(|| link("Remove", Message::Removing)), link("Close", Message::ClosePanel)];
+                (head.spacing(20).align_y(Center).into(), Row::with_children(made.chain(usual)).wrap().into())
+            }
+            Panel::Removing => {
+                let all = h.emojis.iter().filter(|e| h.may_remove(e)).map(|e| {
+                    let line = row![self.emoji(h, e, 28.), mono(&e.name, 14., BONE)].spacing(8).align_y(Center);
+                    plain(line).padding([6, 10]).on_press(Message::RemoveEmoji(e.id)).into()
+                });
+                let head = row![say("Click an emoji to remove it for everyone").width(Fill), link("Done", Message::Removing)];
+                (head.spacing(20).align_y(Center).into(), Row::with_children(all).wrap().into())
+            }
+            Panel::Naming { shown, name, busy, .. } => {
+                let k = 48. / shown.w.max(shown.h);
+                let line = row![
+                    image(shown.at(self.started.elapsed())).width(shown.w * k).height(shown.h * k),
+                    field("its_name", name, "emoji-name", Message::EmojiName).on_submit(Message::MakeEmoji).width(260),
+                    cut_button(if *busy { "Adding" } else { "Add it" }, 110., ORANGE, Message::MakeEmoji),
+                ];
+                let head = row![say("Name your emoji. Everyone here can use it.").width(Fill), link("Cancel", Message::ShowEmoji)];
+                (head.spacing(20).align_y(Center).into(), line.spacing(20).align_y(Center).into())
+            }
+            Panel::Gifs => {
+                let g = &h.search;
+                let what: Element<'a, Message> = match g.can {
+                    Some(true) => field("Search GIFs", &g.words, "gif-words", Message::GifWords).width(Fill).into(),
+                    Some(false) if h.admin() => say("GIFs sent here before. To search for more, add a free Giphy key in the dashboard, under Settings.").width(Fill).into(),
+                    _ => say("GIFs sent here before").width(Fill).into(),
+                };
+                let head = row![what, (g.can == Some(true)).then(|| mono("Powered by GIPHY", 14., STONE)), link("Close", Message::ClosePanel)];
+                let all = g.found.iter().map(|gif| {
+                    let look: Element<'a, Message> = match h.pictures.get(&gif.preview()) {
+                        Some(Some(p)) => image(p.at(self.started.elapsed())).width(p.w * 90. / p.h).height(90).into(),
+                        _ => container(space()).width(120).height(90).style(|_| container::background(Color::from_rgb8(0x22, 0x21, 0x1e))).into(),
+                    };
+                    plain(look).padding(3).on_press(Message::SendGif(gif.clone())).into()
+                });
+                let more: Option<Element<'a, Message>> = match (g.loading, g.next) {
+                    (true, _) => Some(mono("Loading", 14., STONE).into()),
+                    (_, Some(_)) => Some(link("Show more", Message::MoreGifs)),
+                    _ if g.found.is_empty() => Some(say(if g.words.trim().is_empty() { "No GIFs yet. Send one with Attach." } else { "Nothing found." }).into()),
+                    _ => None,
+                };
+                (head.spacing(20).align_y(Center).into(), column![Row::with_children(all).wrap(), more].spacing(8).into())
+            }
+        };
+        let body = scrollable(container(body).width(Fill).padding(iced::Padding { right: 14., ..iced::Padding::ZERO }));
+        container(column![head, body].spacing(8)).max_height(300).padding(iced::Padding { top: 12., right: 28., bottom: 8., left: 28. }).into()
+    }
+
+    /// An emoji someone made, or its name until the picture is here.
+    fn emoji<'a>(&'a self, h: &'a Home, e: &'a Emoji, size: f32) -> Element<'a, Message> {
+        match h.pictures.get(&format!("media/{}", e.media_id)) {
+            Some(Some(p)) => {
+                let k = size / p.w.max(p.h);
+                container(image(p.at(self.started.elapsed())).width(p.w * k).height(p.h * k)).center(size).into()
+            }
+            _ => container(mono(&e.name, 10., STONE)).center(size).clip(true).into(),
+        }
+    }
+
+    /// What someone wrote, with the emoji people made as pictures.
+    fn words<'a>(&'a self, h: &'a Home, all: &'a str) -> Element<'a, Message> {
+        let lines = pieces(all, &h.emojis);
+        let found = lines.iter().flatten().flatten().filter(|p| matches!(p, Piece::Emoji(_))).count();
+        let write = |s: &'a str| text(s).size(17).color(self.ink()).shaping(Shaping::Advanced);
+        if found == 0 {
+            return write(all).into();
+        }
+        // Emoji on their own are bigger
+        let alone = found <= 12 && lines.iter().flatten().flatten().all(|p| matches!(p, Piece::Emoji(_)));
+        let size = if alone { 48. } else { 24. };
+        let show = |p: &Piece<'a>| match *p {
+            Piece::Text(s) => write(s).into(),
+            Piece::Emoji(e) => hint(self.emoji(h, e, size), format!(":{}:", e.name)),
+        };
+        let lines = lines.iter().map(|words| {
+            let words = words.iter().map(|word| match word.as_slice() {
+                [one] => show(one),
+                many => Row::with_children(many.iter().map(show)).align_y(Center).into(),
+            });
+            // As wide as a space
+            Row::with_children(words).spacing(4.5).align_y(Center).wrap().into()
+        });
+        Column::with_children(lines).into()
     }
 
     /// What can be done with a message, shown when the mouse is over it.
@@ -1181,14 +1507,14 @@ impl App {
             body = body.push(row![mark, text(quote).color(self.faint()).shaping(Shaping::Advanced)].spacing(10).align_y(Center));
         }
         if !m.content.is_empty() {
-            body = body.push(text(&m.content).size(17).color(self.ink()).shaping(Shaping::Advanced));
+            body = body.push(self.words(h, &m.content));
         }
         if let Some(path) = shown_picture(m) {
             let most = if m.sticker.is_some() { (160., 160.) } else { (420., 320.) };
             body = body.push(match h.pictures.get(&path) {
                 Some(Some(p)) => {
                     let k = (most.0 / p.w).min(most.1 / p.h).min(1.);
-                    Element::from(image(p.handle.clone()).width(p.w * k).height(p.h * k))
+                    Element::from(image(p.at(self.started.elapsed())).width(p.w * k).height(p.h * k))
                 }
                 _ => mono("Picture", 14., self.faint()).into(),
             });
@@ -1212,7 +1538,7 @@ impl App {
         if !m.reactions.is_empty() {
             let all = m.reactions.iter().map(|r| {
                 let label = match reaction_picture(&r.emoji).map(|path| h.pictures.get(&path)) {
-                    Some(Some(Some(p))) => image(p.handle.clone()).height(24).into(),
+                    Some(Some(Some(p))) => image(p.at(self.started.elapsed())).height(24).into(),
                     Some(_) => word("Picture", &r.user_ids),
                     None => word(&r.emoji, &r.user_ids),
                 };
@@ -1224,7 +1550,11 @@ impl App {
             Some((_, Asking::React)) => {
                 let all = EMOJI.iter().map(|e| plain(text(*e).size(20).shaping(Shaping::Advanced)).padding([4, 6]).on_press(Message::React(m.id, e.to_string(), true)).into());
                 let close = plain(mono("Close", 14., self.faint())).padding([8, 6]).on_press(Message::Ask(None));
-                body = body.push(Row::with_children(all).push(close).wrap());
+                let made = h.emojis.iter().map(|e| {
+                    let b = plain(self.emoji(h, e, 24.)).padding([4, 6]).on_press(Message::React(m.id, format!("emo:{}", e.media_id), true));
+                    hint(b, format!(":{}:", e.name))
+                });
+                body = body.push(Row::with_children(made.chain(all)).push(close).wrap());
             }
             Some((_, Asking::Delete)) => {
                 let line = row![
@@ -1300,7 +1630,7 @@ impl App {
         if let Some(why) = &g.why {
             foot = foot.push(text(why).font(bold()).color(ORANGE));
         }
-        fill(BLACK, column![canvas(Art::SignIn("Hello there")).width(Fill).height(Fill), column![who, foot].spacing(18).padding([24, 40])]).into()
+        fill(BLACK, column![canvas(Art::SignIn("Bunker")).width(Fill).height(Fill), column![who, foot].spacing(18).padding([24, 40])]).into()
     }
 }
 
@@ -1314,6 +1644,37 @@ impl Home {
     /// A channel's name, or the other person's in direct messages.
     fn name<'a>(&'a self, c: &'a Channel) -> &'a str {
         c.peer_id.filter(|_| c.dm).and_then(|id| self.user(id)).map_or(&c.name, |u| &u.display_name)
+    }
+    /// Where the pictures on screen are, the most wanted first.
+    fn needed(&self) -> Vec<String> {
+        let mut need = vec![];
+        if let Some(Panel::Gifs) = self.panel {
+            need.extend(self.search.found.iter().map(Gif::preview));
+        }
+        need.extend(self.emojis.iter().map(|e| format!("media/{}", e.media_id)));
+        need.extend(self.users.iter().filter_map(face_path));
+        if let Some(log) = self.now.and_then(|id| self.logs.get(&id)) {
+            for m in log.msgs.values().rev() {
+                need.extend(face_path(&m.author));
+                need.extend(shown_picture(m));
+                need.extend(m.reactions.iter().filter_map(|r| reaction_picture(&r.emoji)));
+            }
+        }
+        let mut seen = HashSet::new();
+        need.retain(|path| seen.insert(path.clone()));
+        need
+    }
+    fn moves(&self) -> bool {
+        self.needed().iter().any(|path| matches!(self.pictures.get(path), Some(Some(p)) if p.moves()))
+    }
+    /// Takes note of a new emoji. It can be heard of twice: as an answer and as news.
+    fn know(&mut self, e: Emoji) {
+        self.emojis.retain(|old| old.id != e.id);
+        let i = self.emojis.partition_point(|old| old.name < e.name);
+        self.emojis.insert(i, e);
+    }
+    fn may_remove(&self, e: &Emoji) -> bool {
+        e.created_by == self.s.me || self.admin()
     }
     fn admin(&self) -> bool {
         self.user(self.s.me).is_some_and(|u| u.role == "admin")
@@ -1343,7 +1704,7 @@ impl Home {
     /// Someone's own picture, or the drawn one.
     fn face(&self, u: &User, size: f32) -> Element<'static, Message> {
         match face_path(u).and_then(|path| self.pictures.get(&path)) {
-            Some(Some(p)) => image(p.handle.clone()).width(size).height(size).content_fit(iced::ContentFit::Cover).into(),
+            Some(Some(p)) => image(p.still()).width(size).height(size).content_fit(iced::ContentFit::Cover).into(),
             _ => canvas(Art::Face(u.display_name.clone())).width(size).height(size).into(),
         }
     }
@@ -1361,17 +1722,22 @@ fn shown_picture(m: &Msg) -> Option<String> {
     sticker.or(file.map(|f| &f.id)).map(|id| format!("media/{id}"))
 }
 fn reaction_picture(emoji: &str) -> Option<String> {
-    emoji.strip_prefix("gif:").or(emoji.strip_prefix("stk:")).map(|id| format!("media/{id}"))
+    emoji.strip_prefix("gif:").or(emoji.strip_prefix("stk:")).or(emoji.strip_prefix("emo:")).map(|id| format!("media/{id}"))
 }
 
-/// Unpacks a picture and shrinks it to what is ever shown. A moving one shows its first frame.
+/// Unpacks a picture and shrinks it to what is ever shown.
 fn decode(bytes: &[u8]) -> Option<Picture> {
     use ::image::{DynamicImage, ImageDecoder, ImageReader, Limits};
     let mut r = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     // A small file can claim to be an enormous picture
     let mut limits = Limits::default();
     (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(16_000), Some(16_000), Some(256 << 20));
-    r.limits(limits);
+    r.limits(limits.clone());
+    if r.format() == Some(::image::ImageFormat::Gif)
+        && let Some(p) = decode_moving(bytes, limits)
+    {
+        return Some(p);
+    }
     let mut decoder = r.into_decoder().ok()?;
     let turn = decoder.orientation().ok()?;
     let mut all = DynamicImage::from_decoder(decoder).ok()?;
@@ -1381,10 +1747,116 @@ fn decode(bytes: &[u8]) -> Option<Picture> {
         all = all.thumbnail(most.0, most.1);
     }
     let (w, h) = (all.width(), all.height());
-    Some(Picture { handle: image::Handle::from_rgba(w, h, all.into_rgba8().into_raw()), w: w as f32, h: h as f32 })
+    Some(Picture { frames: vec![(image::Handle::from_rgba(w, h, all.into_rgba8().into_raw()), 0)], w: w as f32, h: h as f32 })
+}
+
+/// Unpacks a GIF. A long one keeps fewer frames, so it takes a limited amount of memory.
+fn decode_moving(bytes: &[u8], limits: ::image::Limits) -> Option<Picture> {
+    use ::image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder, imageops::thumbnail};
+    const MOST: usize = 20 << 20;
+    let mut d = GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    d.set_limits(limits).ok()?;
+    let (w, h) = d.dimensions();
+    let k = (420. / w as f32).min(320. / h as f32).min(1.);
+    let (tw, th) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
+    // A small file can also claim to have endless enormous frames
+    let most = (600_000_000 / (u64::from(w) * u64::from(h)).max(1)).max(1) as usize;
+    let mut kept: Vec<(Vec<u8>, u32)> = vec![];
+    let mut every = 1;
+    for (i, f) in d.into_frames().take(most).map_while(Result::ok).enumerate() {
+        let (n, per) = f.delay().numer_denom_ms();
+        // As browsers do: no time at all means a tenth of a second
+        let ms = Some(n / per.max(1)).filter(|ms| *ms > 10).unwrap_or(100);
+        if i % every != 0 {
+            kept.last_mut()?.1 += ms;
+            continue;
+        }
+        let f = f.into_buffer();
+        kept.push((if (tw, th) == (w, h) { f } else { thumbnail(&f, tw, th) }.into_raw(), ms));
+        if kept.len() * kept[0].0.len() > MOST && kept.len() > 1 {
+            // Every second frame goes, and the one before it is shown for longer
+            every *= 2;
+            kept = kept.chunks_mut(2).map(|two| (std::mem::take(&mut two[0].0), two.iter().map(|f| f.1).sum())).collect();
+        }
+    }
+    let mut end = 0;
+    let frames: Vec<_> = kept
+        .into_iter()
+        .map(|(f, ms)| {
+            end += ms;
+            (image::Handle::from_rgba(tw, th, f), end)
+        })
+        .collect();
+    (!frames.is_empty()).then_some(Picture { frames, w: tw as f32, h: th as f32 })
+}
+
+/// Makes any picture small enough for an emoji, and suggests a name.
+fn new_emoji(path: &std::path::Path) -> Result<(Vec<u8>, Picture, String), String> {
+    use ::image::ImageFormat;
+    const MOST: usize = 256 << 10;
+    let wrong = || "Can't read that picture.".to_owned();
+    if std::fs::metadata(path).map_err(|_| wrong())?.len() > net::PICTURE_BYTES {
+        return Err("That picture is too big. Use one under 16 MB.".into());
+    }
+    let mut bytes = std::fs::read(path).map_err(|_| wrong())?;
+    let shown = decode(&bytes).ok_or("That is not a picture this app knows. Use PNG, JPEG, WebP or GIF.")?;
+    if shown.moves() {
+        if bytes.len() > MOST {
+            return Err("A moving emoji can be 256 KB at most.".into());
+        }
+    } else {
+        // Drawn anew at the size it is needed. That also leaves out where a photo was taken.
+        let image::Handle::Rgba { width, height, pixels, .. } = shown.still() else { return Err(wrong()) };
+        let all = ::image::RgbaImage::from_raw(width, height, pixels.to_vec()).ok_or_else(wrong)?;
+        let all = ::image::DynamicImage::from(all);
+        let small = if width > 128 || height > 128 { all.thumbnail(128, 128) } else { all };
+        bytes.clear();
+        small.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png).map_err(|_| wrong())?;
+    }
+    let name = emoji_name(&path.file_stem().unwrap_or_default().to_string_lossy());
+    Ok((bytes, shown, name))
 }
 
 // Words
+
+/// What an emoji can be called.
+fn emoji_name(typed: &str) -> String {
+    let all = typed.trim().chars().map(|c| if matches!(c, ' ' | '-') { '_' } else { c.to_ascii_lowercase() });
+    all.filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(32).collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Piece<'a> {
+    Text(&'a str),
+    Emoji(&'a Emoji),
+}
+
+/// Takes a text apart into lines, words, and the emoji in them.
+fn pieces<'a>(all: &'a str, emojis: &'a [Emoji]) -> Vec<Vec<Vec<Piece<'a>>>> {
+    let word = |w: &'a str| {
+        let (mut out, mut rest, mut from) = (vec![], w, 0);
+        while let Some(i) = rest[from..].find(':').map(|i| i + from) {
+            let Some(len) = rest[i + 1..].find(':') else { break };
+            let name = &rest[i + 1..i + 1 + len];
+            match emojis.iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
+                Some(e) => {
+                    if i > 0 {
+                        out.push(Piece::Text(&rest[..i]));
+                    }
+                    out.push(Piece::Emoji(e));
+                    (rest, from) = (&rest[i + len + 2..], 0);
+                }
+                // The second colon may start a name of its own
+                None => from = i + 1,
+            }
+        }
+        if !rest.is_empty() || out.is_empty() {
+            out.push(Piece::Text(rest));
+        }
+        out
+    };
+    all.split('\n').map(|line| line.split(' ').map(word).collect()).collect()
+}
 
 /// What was written, as the server takes it.
 fn written(c: &text_editor::Content) -> String {
@@ -1434,6 +1906,11 @@ fn under<'a>(art: Art, e: impl Into<Element<'a, Message>>) -> Element<'a, Messag
 fn labelled<'a>(e: Element<'a, Message>, label: String, light: bool) -> Element<'a, Message> {
     let tag = container(wide(label, 17., if light { BLACK } else { BONE })).padding(iced::Padding { top: 7., right: 22., bottom: 7., left: 14. });
     stack![e, container(under(Art::Label { light }, tag)).width(Fill).height(Fill).align_y(iced::Bottom)].into()
+}
+/// Shows a name while the mouse is over something.
+fn hint<'a>(e: impl Into<Element<'a, Message>>, name: String) -> Element<'a, Message> {
+    let name = container(mono(name, 14., BONE)).padding([4, 8]).style(|_| container::background(BLACK).border(iced::border::width(1).color(STONE)));
+    tooltip(e, name, tooltip::Position::Top).into()
 }
 fn plain<'a>(e: impl Into<Element<'a, Message>>) -> button::Button<'a, Message> {
     button(e).style(|_, _| button::Style::default())

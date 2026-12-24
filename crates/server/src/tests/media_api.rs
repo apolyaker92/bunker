@@ -364,7 +364,6 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (alice, _) = register(&app, "alice").await;
     let (_, list) = call(&app, "GET", "/api/channels", Some(&alice), None).await;
@@ -461,18 +460,11 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
     .await;
     assert_eq!(page["mime"], "application/octet-stream");
     // An optional ceiling can be set for a server that wants one.
-    let capped_app = crate::build_router(
-        Arc::new(AppState {
-            chat: chat.clone(),
-            voice: None,
-        }),
-        RouterConfig {
-            max_upload: Some(1024 * 1024),
-            ..Default::default()
-        },
-    );
+    let mut limited = (*chat.settings()).clone();
+    limited.max_upload = 1024 * 1024;
+    chat.set_settings(limited);
     let capped = raw(
-        &capped_app,
+        &app,
         "POST",
         "/api/media",
         Some(&alice),
@@ -498,10 +490,9 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
 async fn very_large_files_need_an_admins_approval_first() {
     let pool = db::open_memory().await.unwrap();
     // For the test, "very large" is 1 MB.
-    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_approval_bytes(1024 * 1024));
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).having(|s| s.approval_bytes = 1024 * 1024));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (admin, _) = register(&app, "alex").await;
     let (member, member_id) = register(&app, "brother").await;
@@ -717,10 +708,9 @@ async fn very_large_files_need_an_admins_approval_first() {
 #[tokio::test]
 async fn one_approval_cannot_be_spent_by_parallel_uploads() {
     let pool = db::open_memory().await.unwrap();
-    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_approval_bytes(1024 * 1024));
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).having(|s| s.approval_bytes = 1024 * 1024));
     let app = router(Arc::new(AppState {
         chat,
-        voice: None,
     }));
     let (admin, _) = register(&app, "alex").await;
     let (member, _) = register(&app, "brother").await;
@@ -894,10 +884,9 @@ async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_fr
 async fn a_surge_of_uploads_stops_everyone_until_an_admin_resumes() {
     let pool = db::open_memory().await.unwrap();
     // For the test: 3 MB within an hour is a surge.
-    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_burst(3 * 1024 * 1024, 60));
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).having(|s| s.burst_bytes = 3 * 1024 * 1024));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (admin, _) = register(&app, "alex").await;
     let (member, _) = register(&app, "brother").await;
@@ -1037,10 +1026,9 @@ async fn a_surge_of_uploads_stops_everyone_until_an_admin_resumes() {
 #[tokio::test]
 async fn old_messages_and_the_files_only_they_used_are_deleted_after_the_retention_period() {
     let pool = db::open_memory().await.unwrap();
-    let chat = Arc::new(chat::Chat::new(pool.clone(), CODE.into()).with_retention_days(30));
+    let chat = Arc::new(chat::Chat::new(pool.clone(), CODE.into()).having(|s| s.retention_days = 30));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (alice, _) = register(&app, "alice").await;
     let (_, list) = call(&app, "GET", "/api/channels", Some(&alice), None).await;
@@ -1622,4 +1610,44 @@ async fn favorite_gifs_have_their_own_list() {
     assert_eq!(gifs[0]["mediaId"], media);
     assert_eq!(gifs[0]["favorite"], true);
     assert_eq!(gifs[0]["by"], "alice");
+}
+
+#[tokio::test]
+async fn emoji_have_one_name_each_and_only_their_maker_or_an_admin_removes_them() {
+    let app = chat_app().await;
+    let (admin, _) = register(&app, "admin").await;
+    let (bob, _) = register(&app, "bob").await;
+    let (eve, _) = register(&app, "eve").await;
+    let make = |who: String, name: &str, picture: Vec<u8>| {
+        let (app, uri) = (app.clone(), format!("/api/emojis?name={name}"));
+        async move { raw(&app, "POST", &uri, Some(&who), picture).await }
+    };
+    let (status, made) = make(bob.clone(), "Party_1", png(10)).await;
+    assert_eq!((status, made["name"].as_str()), (StatusCode::OK, Some("party_1")));
+    assert_eq!(make(eve.clone(), "party_1", png(10)).await.0, StatusCode::CONFLICT);
+    for bad in ["x", "two%20words", "caf%C3%A9", "a:b", &"a".repeat(33)] {
+        assert_eq!(make(eve.clone(), bad, png(10)).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(make(eve.clone(), "text", b"hello".to_vec()).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(make(eve.clone(), "big", png(crate::emojis::MAX_BYTES + 1)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let (_, list) = call(&app, "GET", "/api/channels", Some(&bob), None).await;
+    let general = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_i64().unwrap();
+    let say = Some(serde_json::json!({ "content": ":party_1:" }));
+    let (_, message) = call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&bob), say).await;
+    let reaction = format!("/api/messages/{}/reaction", message["id"]);
+    let with = format!("emo:{}", made["mediaId"].as_str().unwrap());
+    let react = |on: bool| Some(serde_json::json!({ "emoji": with, "on": on }));
+    assert_eq!(call(&app, "PUT", &reaction, Some(&eve), react(true)).await.0, StatusCode::OK);
+
+    let uri = format!("/api/emojis/{}", made["id"]);
+    assert_eq!(call(&app, "DELETE", &uri, Some(&eve), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "DELETE", &uri, Some(&admin), None).await.0, StatusCode::OK);
+    assert_eq!(call(&app, "DELETE", &uri, Some(&admin), None).await.0, StatusCode::NOT_FOUND);
+    // The reaction stays and can be taken back, but nobody can add it now
+    assert_eq!(call(&app, "PUT", &reaction, Some(&bob), react(true)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&app, "PUT", &reaction, Some(&eve), react(false)).await.0, StatusCode::OK);
+    assert_eq!(make(eve, "party_1", png(10)).await.0, StatusCode::OK, "the name is free again");
+    let (_, list) = call(&app, "GET", "/api/emojis", Some(&bob), None).await;
+    assert_eq!(list["emojis"].as_array().unwrap().len(), 1);
 }

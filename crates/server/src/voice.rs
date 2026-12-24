@@ -31,27 +31,13 @@ pub struct VoiceConfig {
     pub livekit_port: u16,
 }
 
-impl VoiceConfig {
-    /// `LIVEKIT_KEYS` uses LiveKit's own `"<key>: <secret>"` format, so one `.env` file serves both
-    /// the media server and this one. `None` when it is not set: calls are then off.
-    pub fn from_env() -> Result<Option<Self>, String> {
-        let Ok(keys) = std::env::var("LIVEKIT_KEYS") else { return Ok(None) };
-        let (api_key, api_secret) = parse_keys(&keys)?;
-        let livekit_port = match std::env::var("LIVEKIT_PORT") {
-            Ok(port) => port.parse().map_err(|_| "LIVEKIT_PORT is not a port number")?,
-            Err(_) => 7880,
-        };
-        let public_url = std::env::var("LIVEKIT_PUBLIC_URL").ok().filter(|url| !url.is_empty());
-        Ok(Some(Self { api_key, api_secret, public_url, livekit_port }))
-    }
-}
-
-fn parse_keys(raw: &str) -> Result<(String, String), String> {
+/// LiveKit's own `"<key>: <secret>"` format, so one `.env` file serves both servers.
+pub(crate) fn parse_keys(raw: &str) -> Result<(String, String), &'static str> {
     let first = raw.split(',').next().unwrap_or_default();
-    let (key, secret) = first.split_once(':').ok_or("LIVEKIT_KEYS must look like \"<key>: <secret>\"")?;
+    let (key, secret) = first.split_once(':').ok_or("LiveKit's keys look like \"<key>: <secret>\".")?;
     let (key, secret) = (key.trim(), secret.trim());
     if key.is_empty() || secret.is_empty() {
-        return Err("LIVEKIT_KEYS has an empty key or secret".into());
+        return Err("LiveKit's key or secret is empty.");
     }
     Ok((key.to_owned(), secret.to_owned()))
 }
@@ -105,7 +91,8 @@ pub async fn issue_token(
     Json(request): Json<TokenRequest>,
 ) -> ApiResult<TokenResponse> {
     crate::moderation::ensure_active(&user)?;
-    let config = state
+    let settings = state.chat.settings();
+    let config = settings
         .voice
         .as_ref()
         .ok_or(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Calls are not set up on this server."))?;

@@ -53,7 +53,7 @@ pub async fn audit(chat: &Chat, actor: i64, action: &str, target: Option<i64>, d
 /// never disabled or timed out) and nobody else. Run at start and whenever an
 /// account is created, so an owner's name can be signed up after the setting.
 pub async fn apply_owners(chat: &Chat) {
-    let _ = sqlx::query("UPDATE users SET owner = 0 WHERE owner != 0")
+    let _ = sqlx::query("UPDATE users SET owner = founder WHERE owner != founder")
         .execute(&chat.db)
         .await;
     for name in &chat.owners {
@@ -325,6 +325,34 @@ pub struct AuditQuery {
     limit: Option<i64>,
 }
 
+/// An action as it reads between who did it and to whom.
+fn in_words(action: &str) -> &str {
+    match action {
+        "role" => "changed the role of",
+        "disable" => "turned off the account of",
+        "enable" => "turned on the account of",
+        "timeout" => "timed out",
+        "timeout_end" => "ended the time-out of",
+        "set_password" => "set a new password for",
+        "set_display_name" => "renamed",
+        "voice_kick" => "removed from a call",
+        "voice_mute" => "muted",
+        "message_pin" => "pinned a message",
+        "channel_create" => "made a channel",
+        "channel_delete" => "deleted a channel",
+        "channel_edit" => "changed a channel",
+        "channel_access" => "changed who can use a channel",
+        "server_delete" => "deleted a server",
+        "settings" => "changed settings",
+        "invite" => "made an invite code",
+        "invites_cancel" => "cancelled the unused codes",
+        "uploads_pause" => "paused uploads",
+        "uploads_resume" => "turned uploads on",
+        "upload_decision" => "decided about a big file",
+        other => other,
+    }
+}
+
 /// `GET /api/admin/audit` (admin): what admins have done lately, newest first.
 pub async fn audit_list(
     State(state): State<Arc<AppState>>,
@@ -352,6 +380,7 @@ pub async fn audit_list(
                 "id": row.get::<i64, _>("id"),
                 "at": row.get::<i64, _>("created_at"),
                 "action": row.get::<String, _>("action"),
+                "did": in_words(row.get("action")),
                 "detail": row.get::<String, _>("detail"),
                 "actor": row.get::<Option<String>, _>("actor"),
                 "target": row.get::<Option<String>, _>("target"),

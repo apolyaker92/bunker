@@ -452,7 +452,6 @@ mod delete_channel_tests {
         let chat = Arc::new(Chat::new(db, "code".into()));
         let state = Arc::new(AppState {
             chat: chat.clone(),
-            voice: None,
         });
         chat.hub.set_voice(
             2,

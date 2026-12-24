@@ -438,7 +438,6 @@ async fn one_time_invites_work_once_and_are_not_used_up_by_a_bad_signup() {
     assert_eq!(added, 1);
     let app = router(Arc::new(AppState {
         chat,
-        voice: None,
     }));
     let attempt = |name: &'static str, password: &'static str, code: &'static str| {
         let app = app.clone();

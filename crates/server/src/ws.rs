@@ -241,7 +241,7 @@ mod update_tests {
     async fn update_departure_is_acknowledged_once_and_cannot_name_another_user() {
         let db=crate::db::open_memory().await.unwrap();
         let chat=Arc::new(crate::chat::Chat::new(db,"update-test".into()));
-        let app=crate::router(Arc::new(AppState{chat:chat.clone(),voice:None}));
+        let app=crate::router(Arc::new(AppState{chat:chat.clone()}));
         let res=app.clone().oneshot(Request::builder().method("POST").uri("/api/auth/register").header("content-type","application/json").body(Body::from(json!({"username":"updater","password":"correct horse battery","inviteCode":"update-test"}).to_string())).unwrap()).await.unwrap();
         let data:Value=serde_json::from_slice(&to_bytes(res.into_body(),1<<20).await.unwrap()).unwrap();
         let id=data["user"]["id"].as_i64().unwrap();
@@ -326,7 +326,7 @@ mod revoked_session_tests {
     async fn a_password_change_ends_the_other_sessions_live_connections_and_signing_out_ends_its_own() {
         let db = crate::db::open_memory().await.unwrap();
         let chat = Arc::new(crate::chat::Chat::new(db, "revoke-test".into()));
-        let app = crate::router(Arc::new(AppState { chat: chat.clone(), voice: None }));
+        let app = crate::router(Arc::new(AppState { chat: chat.clone() }));
         let first = post(&app, "/api/auth/register", None, json!({"username":"revoker","password":"correct horse battery","inviteCode":"revoke-test"})).await;
         let first = first["token"].as_str().unwrap().to_owned();
         let second = post(&app, "/api/auth/login", None, json!({"username":"revoker","password":"correct horse battery"})).await;

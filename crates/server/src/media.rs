@@ -133,7 +133,7 @@ fn too_fast() -> ApiError {
     )
 }
 
-async fn store(
+pub(crate) async fn store(
     db: &SqlitePool,
     kind: &str,
     mime: &str,
@@ -182,15 +182,11 @@ pub(crate) fn clean_file_name(raw: Option<&str>) -> String {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct UploadLimit(pub Option<u64>);
-
 /// `POST /api/media`: any file, as the raw request body, with no size limit
 /// (unless the server sets one). It is written to disk as it arrives, so even a
 /// huge file never sits in memory.
 pub async fn upload(
     State(state): State<Arc<AppState>>,
-    axum::Extension(UploadLimit(limit)): axum::Extension<UploadLimit>,
     user: AuthUser,
     Query(query): Query<UploadQuery>,
     body: Body,
@@ -200,6 +196,7 @@ pub async fn upload(
     if !chat.allow(&format!("upload:{}", user.id), 30, Duration::from_secs(60)) {
         return Err(too_fast());
     }
+    let limit = Some(chat.settings().max_upload).filter(|most| *most > 0);
     let name = clean_file_name(query.name.as_deref());
     let id = new_media_id();
     let storage = |error: std::io::Error| {
@@ -225,7 +222,7 @@ pub async fn upload(
     let (allowed, approved) = crate::approvals::allowed_size(chat, &user, query.approval).await?;
     // Admins' uploads and approved files are logged but do not count toward the surge.
     let counted = user.role != "admin" && !approved;
-    let baseline = if counted && chat.burst_bytes > 0 {
+    let baseline = if counted && chat.settings().burst_bytes > 0 {
         crate::burst::recent_counted(chat).await?
     } else {
         0
@@ -242,7 +239,7 @@ pub async fn upload(
                 head.extend_from_slice(&chunk[..take]);
             }
             size += chunk.len() as u64;
-            if counted && chat.burst_bytes > 0 && baseline + size >= chat.burst_bytes {
+            if counted && chat.settings().burst_bytes > 0 && baseline + size >= chat.settings().burst_bytes {
                 crate::burst::trip(chat, &crate::burst::burst_reason(chat)).await;
                 return Err(crate::burst::paused_error());
             }
@@ -658,6 +655,11 @@ fn sticker_reaction_id(emoji: &str) -> Option<&str> {
     media_reaction_id(emoji, "stk:")
 }
 
+/// `emo:<id>` reacts with an emoji someone made, also by its picture's media id.
+fn custom_reaction_id(emoji: &str) -> Option<&str> {
+    media_reaction_id(emoji, "emo:")
+}
+
 fn media_reaction_id<'a>(emoji: &'a str, prefix: &str) -> Option<&'a str> {
     let id = emoji.strip_prefix(prefix)?;
     (id.len() == 32
@@ -684,7 +686,8 @@ pub async fn react(
     let chat = chat(&state);
     let gif = gif_reaction_id(&request.emoji);
     let sticker = sticker_reaction_id(&request.emoji);
-    if gif.is_none() && sticker.is_none() && !valid_emoji(&request.emoji) {
+    let custom = custom_reaction_id(&request.emoji);
+    if gif.is_none() && sticker.is_none() && custom.is_none() && !valid_emoji(&request.emoji) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "That is not an emoji."));
     }
     if !chat.allow(&format!("react:{}", user.id), 30, Duration::from_secs(10)) {
@@ -745,6 +748,14 @@ pub async fn react(
             .await
             .map_err(internal)?
             .ok_or(ApiError(StatusCode::BAD_REQUEST, "No such sticker."))?;
+    }
+    if let (Some(media_id), true) = (custom, request.on) {
+        sqlx::query("SELECT 1 FROM emojis WHERE media_id = ? AND deleted_at IS NULL")
+            .bind(media_id)
+            .fetch_optional(&chat.db)
+            .await
+            .map_err(internal)?
+            .ok_or(ApiError(StatusCode::BAD_REQUEST, "No such emoji."))?;
     }
 
     let changed = if request.on {

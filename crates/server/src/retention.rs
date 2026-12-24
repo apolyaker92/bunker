@@ -1,8 +1,8 @@
 //! Chat does not keep everything forever: messages older than the retention
-//! period (30 days by default) are deleted, together with the files only they
+//! period are deleted, together with the files only they
 //! used. Stickers and profile pictures are not touched.
 //!
-//! `CHAT_RETENTION_DAYS` sets the period; 0 keeps everything.
+//! The `retentionDays` setting is the period; 0 keeps everything.
 
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -40,10 +40,10 @@ pub async fn purge(chat: &Chat, now: i64) -> Result<Purged, sqlx::Error> {
         .execute(&chat.db)
         .await?;
     remove_stale_partial_uploads(&chat.media_dir).await;
-    if chat.retention_days <= 0 {
+    if chat.settings().retention_days <= 0 {
         return Ok(Purged::default());
     }
-    let cutoff = now - chat.retention_days * DAY_MS;
+    let cutoff = now - chat.settings().retention_days * DAY_MS;
 
     // Reactions go with their messages (ON DELETE CASCADE).
     // Pinned messages are kept; an unpinned copy is cleared like any other.
@@ -114,12 +114,12 @@ async fn remove_stale_partial_uploads(dir: &Path) {
 /// loop runs even when messages are kept forever, because the log tables,
 /// upload requests and sessions cleaned above have their own clocks.
 pub fn spawn(chat: Arc<Chat>) {
-    if chat.retention_days <= 0 {
+    if chat.settings().retention_days <= 0 {
         println!("retention: off, chat is kept forever (housekeeping still runs)");
     } else {
         println!(
             "retention: messages and files older than {} days are deleted",
-            chat.retention_days
+            chat.settings().retention_days
         );
     }
     tokio::spawn(async move {

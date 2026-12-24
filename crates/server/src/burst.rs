@@ -70,7 +70,7 @@ pub async fn recent_counted(chat: &Chat) -> Result<u64, ApiError> {
             .await
             .map_err(internal)?
             .get("at");
-    let since = (now_ms() - chat.burst_window_ms).max(resumed);
+    let since = (now_ms() - chat.settings().burst_window_ms).max(resumed);
     let total: i64 = sqlx::query(
         "SELECT COALESCE(SUM(size), 0) AS total FROM upload_log WHERE counted = 1 AND created_at > ?",
     )
@@ -122,21 +122,21 @@ pub async fn record_upload(
     .bind(now_ms())
     .execute(&chat.db)
     .await;
-    if counted && chat.burst_bytes > 0 && baseline + size >= chat.burst_bytes {
+    if counted && chat.settings().burst_bytes > 0 && baseline + size >= chat.settings().burst_bytes {
         trip(chat, &burst_reason(chat)).await;
     }
 }
 
 pub fn burst_reason(chat: &Chat) -> String {
     const GB: u64 = 1024 * 1024 * 1024;
-    let amount = if chat.burst_bytes >= GB {
-        format!("{} GB", chat.burst_bytes / GB)
+    let amount = if chat.settings().burst_bytes >= GB {
+        format!("{} GB", chat.settings().burst_bytes / GB)
     } else {
-        format!("{} MB", chat.burst_bytes / (1024 * 1024))
+        format!("{} MB", chat.settings().burst_bytes / (1024 * 1024))
     };
     format!(
         "{amount} or more was uploaded in {} minutes.",
-        chat.burst_window_ms / 60_000
+        chat.settings().burst_window_ms / 60_000
     )
 }
 
@@ -157,8 +157,8 @@ pub async fn get_state(State(state): State<Arc<AppState>>, user: AuthUser) -> Ap
         "reason": row.get::<Option<String>, _>("reason"),
         "pausedAt": row.get::<Option<i64>, _>("paused_at"),
         "windowBytes": recent_counted(chat).await?,
-        "limitBytes": chat.burst_bytes,
-        "windowMinutes": chat.burst_window_ms / 60_000,
+        "limitBytes": chat.settings().burst_bytes,
+        "windowMinutes": chat.settings().burst_window_ms / 60_000,
     })))
 }
 
@@ -202,7 +202,7 @@ pub async fn history(
         })
         .collect();
     // Who sent how much in the current window.
-    let since = now_ms() - chat.burst_window_ms;
+    let since = now_ms() - chat.settings().burst_window_ms;
     let totals = sqlx::query(
         "SELECT l.user_id, u.display_name, COUNT(*) AS files, SUM(l.size) AS bytes \
          FROM upload_log l JOIN users u ON u.id = l.user_id \

@@ -539,7 +539,6 @@ async fn direct_messages_private_and_read_only_channels() {
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (alice, alice_id) = register(&app, "alice").await; // admin
     let (bob, bob_id) = register(&app, "bob").await;

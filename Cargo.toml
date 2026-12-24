@@ -5,5 +5,5 @@ members = ["crates/app", "crates/server"]
 # Calls, video and drawing are too slow without optimising
 [profile.dev.package."*"]
 opt-level = 2
-[profile.dev.package.chat-app]
+[profile.dev.package.bunker]
 opt-level = 1

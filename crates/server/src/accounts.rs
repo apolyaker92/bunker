@@ -71,7 +71,7 @@ impl AuthUser {
 }
 
 /// Compares in time that depends only on length, not on where a mismatch is.
-fn secrets_match(a: &str, b: &str) -> bool {
+pub(crate) fn secrets_match(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -220,6 +220,12 @@ pub struct RegisterRequest {
     invite_code: String,
 }
 
+impl RegisterRequest {
+    pub fn new(username: String, password: String, invite_code: String) -> Self {
+        Self { username, password, display_name: None, invite_code }
+    }
+}
+
 pub async fn register(
     State(state): State<Arc<AppState>>,
     ClientAddress(address): ClientAddress,
@@ -237,7 +243,7 @@ pub async fn register(
         ));
     }
     // The shared access code always works; otherwise it must be an unused one-time code.
-    let master = secrets_match(&request.invite_code, &chat.invite_code);
+    let master = secrets_match(&request.invite_code, &chat.settings().invite_code);
     let invite = invite_hash(&request.invite_code);
     if !master {
         let known = sqlx::query("SELECT 1 FROM invites WHERE code_hash = ? AND used_at IS NULL")

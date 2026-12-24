@@ -15,7 +15,6 @@ async fn chat_state() -> Arc<AppState> {
     let pool = db::open_memory().await.unwrap();
     Arc::new(AppState {
         chat: Arc::new(chat::Chat::new(pool, CODE.into())),
-        voice: None,
     })
 }
 

@@ -1,0 +1,62 @@
+@font-face { font-family: Wide; src: url(/admin/wide.ttf); }
+@font-face { font-family: Text; src: url(/admin/text.ttf); }
+@font-face { font-family: Text; font-weight: 700; src: url(/admin/bold.ttf); }
+:root {
+  color-scheme: light;
+  --ink: #000; --paper: #ecebe6; --line: #b9b7af; --dim: #55534d; --orange: #ff4d00; --blue: #3d19ff; --bad: #b30f00;
+  --cut: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 Text, system-ui, sans-serif; }
+h1, h2 { font-family: Wide, sans-serif; line-height: 1.2; text-transform: uppercase; font-weight: 400; }
+h1 { font-size: 24px; margin: 0 0 24px; }
+h2 { font-size: 16px; margin: 40px 0 12px; padding-bottom: 8px; border-bottom: 2px solid var(--ink); }
+p { margin: 0 0 12px; max-width: 65ch; }
+.dim { color: var(--dim); }
+a { color: var(--blue); }
+
+header { background: var(--ink); color: #fff; padding: 0 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 0 24px; }
+header strong { font: 16px Wide, sans-serif; text-transform: uppercase; color: var(--orange); padding: 14px 0; overflow-wrap: anywhere; }
+nav { display: flex; flex-wrap: wrap; flex: 1; }
+nav a { color: #fff; text-decoration: none; padding: 14px 12px; }
+nav a:hover { text-decoration: underline; }
+nav a[aria-current] { background: var(--orange); color: #000; }
+main { max-width: 960px; margin: 0 auto; padding: 32px 24px 96px; }
+main.small { max-width: 480px; padding-top: 64px; }
+
+button { font: inherit; background: var(--ink); color: #fff; border: 0; padding: 10px 18px; min-height: 44px; cursor: pointer; clip-path: var(--cut); }
+button.main { background: var(--orange); color: #000; }
+button.plain { background: none; color: inherit; padding: 10px 8px; clip-path: none; text-decoration: underline; }
+button.bad { background: var(--bad); }
+button:hover { filter: brightness(1.15); }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+/* A cut corner would cut the outline off too */
+button:focus-visible { clip-path: none; }
+header :focus-visible { outline-color: #fff; outline-offset: -4px; }
+
+label { display: block; margin-bottom: 16px; }
+label > span { display: block; }
+label small { display: block; color: var(--dim); font-size: 14px; }
+input, select { font: inherit; color: inherit; width: 100%; padding: 9px 12px; min-height: 44px; background: #fff; border: 2px solid var(--ink); border-radius: 0; }
+input:disabled, select:disabled { background: transparent; border-color: var(--line); }
+label.check { display: flex; gap: 12px; align-items: flex-start; }
+label.check input { width: 22px; height: 22px; min-height: 0; margin: 1px 0 0; flex: none; accent-color: var(--blue); }
+form.row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+form.row label { flex: 1 1 180px; margin: 0; }
+
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 8px 24px; margin: 0 0 12px; }
+dt { color: var(--dim); }
+dd { margin: 0; overflow-wrap: anywhere; }
+ul { list-style: none; margin: 0; padding: 0; }
+li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+li > .who { flex: 1 1 220px; overflow-wrap: anywhere; }
+li > form { flex: 1 1 100%; padding: 8px 0 12px; }
+.buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+code { font: inherit; background: #fff; border: 2px solid var(--ink); padding: 8px 12px; display: inline-block; overflow-wrap: anywhere; user-select: all; }
+
+#note { position: fixed; left: 24px; right: 24px; bottom: 24px; max-width: 640px; margin: 0 auto; padding: 12px 18px; background: var(--ink); color: #fff; }
+#note:empty { display: none; }
+#note.bad { background: var(--bad); }
+@media (max-width: 600px) { main { padding: 24px 16px 96px; } header { padding: 0 16px; } dl { grid-template-columns: 1fr; gap: 0; } dd { margin-bottom: 8px; } }

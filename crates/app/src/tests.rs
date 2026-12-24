@@ -100,7 +100,7 @@ fn texts(a: &App) -> Vec<&str> {
     h.now.and_then(|id| h.logs.get(&id)).map_or(vec![], |l| l.msgs.values().map(|m| m.content.as_str()).collect())
 }
 
-fn server(voice: Option<chat_server::voice::VoiceConfig>) -> (Rc<Runtime>, String) {
+fn server(voice: Option<bunker_server::voice::VoiceConfig>) -> (Rc<Runtime>, String) {
     let rt = Rc::new(Runtime::new().unwrap());
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let at = listener.local_addr().unwrap().to_string();
@@ -109,7 +109,7 @@ fn server(voice: Option<chat_server::voice::VoiceConfig>) -> (Rc<Runtime>, Strin
     let folder = Folder::new(&format!("server-{}", listener.local_addr().unwrap().port()));
     let files = folder.0.clone();
     SENT.set(Some(folder));
-    rt.spawn(async move { chat_server::serve_in_memory(listener, INVITE, voice, files).await.unwrap() });
+    rt.spawn(async move { bunker_server::serve_in_memory(listener, INVITE, voice, files).await.unwrap() });
     (rt, at)
 }
 
@@ -255,7 +255,7 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("chat-app-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("bunker-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -421,7 +421,8 @@ fn files_that_do_not_go_come_back() {
     assert!(ann.home().moves.is_empty() && ann.texts().is_empty());
 
     // Stopping it, or signing out, ends the work
-    dir.file("a.txt", &vec![7; 150_000_000]);
+    // So big that it can't be over before it is stopped, and quick to make
+    std::fs::File::create(&path).unwrap().set_len(2 << 30).unwrap();
     ann.does(Message::Detach(0));
     attach(&mut ann);
     ann.does(Message::Send);
@@ -436,6 +437,137 @@ fn files_that_do_not_go_come_back() {
     let end = Instant::now() + Duration::from_secs(4);
     ann.until("some time", |_| Instant::now() > end);
     assert_eq!(ann.texts(), ["after"]);
+}
+
+/// A GIF whose frames are each one color, shown for these times.
+fn gif(w: u32, h: u32, times: &[u32]) -> Vec<u8> {
+    use ::image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+    let mut out = vec![];
+    let frames = times.iter().enumerate().map(|(i, ms)| {
+        let c = if i % 2 == 0 { Rgba([255, 77, 0, 255]) } else { Rgba([61, 26, 255, 255]) };
+        Frame::from_parts(RgbaImage::from_pixel(w, h, c), 0, 0, Delay::from_numer_denom_ms(*ms, 1))
+    });
+    GifEncoder::new_with_speed(&mut out, 30).encode_frames(frames).unwrap();
+    out
+}
+
+#[test]
+fn gifs_move_and_stay_small_in_memory() {
+    let p = decode(&gif(20, 10, &[200, 0, 300])).unwrap();
+    assert_eq!(p.frames.iter().map(|f| f.1).collect::<Vec<_>>(), [200, 300, 600], "no time means a tenth of a second");
+    let at = |ms| p.at(Duration::from_millis(ms)).id();
+    assert!(at(0) == at(199) && at(0) != at(200) && at(600) == at(0) && at(599) == p.frames[2].0.id());
+    let long = decode(&gif(420, 320, &[50; 100])).unwrap();
+    assert!(long.bytes() <= 20 << 20 && long.moves());
+    assert_eq!(long.frames.last().unwrap().1, 5000, "it takes as long as before");
+    let one = decode(&gif(8, 8, &[100])).unwrap();
+    assert!(!one.moves());
+}
+
+#[test]
+fn emoji_are_found_in_a_text() {
+    let e = |id, name: &str| Emoji { id, name: name.into(), media_id: String::new(), created_by: 1 };
+    let all = [e(1, "party"), e(2, "ok_1")];
+    let read = |s: &str| {
+        let show = |p: &Piece| match p { Piece::Text(s) => s.to_string(), Piece::Emoji(e) => format!("<{}>", e.id) };
+        let word = |w: &Vec<Piece>| w.iter().map(show).collect::<Vec<_>>().join("|");
+        pieces(s, &all).iter().map(|l| l.iter().map(word).collect::<Vec<_>>().join("_")).collect::<Vec<_>>().join("/")
+    };
+    for (text, want) in [
+        ("hi :party: you", "hi_<1>_you"),
+        (":Party::ok_1:!", "<1>|<2>|!"),
+        ("at 10:30:party:", "at_10:30|<1>"),
+        ("é:nope: 日本:party:\n:party", "é:nope:_日本|<1>/:party"),
+        ("::party::", ":|<1>|:"),
+        ("http://a:80/ ::", "http://a:80/_::"),
+        ("", ""),
+    ] {
+        assert_eq!(read(text), want, "{text:?}");
+    }
+    assert_eq!(emoji_name("My Cat-2 (é).x"), "my_cat_2_x");
+}
+
+#[test]
+fn making_and_using_an_emoji() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let dir = Folder::new("emoji");
+    let big = dir.0.join("Party Cat.png");
+    ::image::RgbaImage::from_pixel(600, 300, ::image::Rgba([255, 77, 0, 255])).save(&big).unwrap();
+    ben.click("Emoji");
+    ben.does(Message::NewEmoji(Some(big)));
+    ben.until("it can be named", |a| matches!(&a.home.as_ref().unwrap().panel, Some(Panel::Naming { name, .. }) if name == "party_cat"));
+    ben.does(Message::EmojiName("party".into()));
+    ben.does(Message::MakeEmoji);
+    let known = |a: &App| a.home.as_ref().unwrap().emojis.len();
+    ben.until("Ben has it", |a| known(a) == 1 && matches!(a.home.as_ref().unwrap().panel, Some(Panel::Emoji)));
+    ann.until("Ann hears of it", |a| known(a) == 1);
+    let e = ann.home().emojis[0].clone();
+    let picture = format!("media/{}", e.media_id);
+    ann.until("Ann has its picture", |a| matches!(a.home.as_ref().unwrap().pictures.get(&picture), Some(Some(p)) if p.w == 128. && p.h == 64.));
+
+    // The same name twice is refused and can be changed
+    ben.does(Message::NewEmoji(Some(dir.file("party.gif", &gif(16, 16, &[100, 100])))));
+    ben.until("it can be named", |a| matches!(a.home.as_ref().unwrap().panel, Some(Panel::Naming { .. })));
+    ben.does(Message::MakeEmoji);
+    ben.until("the refusal", |a| a.note.as_deref() == Some("There already is an emoji with that name."));
+    assert!(matches!(ben.home().panel, Some(Panel::Naming { busy: false, .. })));
+
+    ann.writes("look");
+    ann.does(Message::Insert(" :party: ".into()));
+    ann.does(Message::Send);
+    ben.until("it arrives", |a| texts(a) == ["look :party:"]);
+    assert!(ben.sees("look") && !ben.sees("look :party:"), "the name is a picture");
+    ben.does(Message::React(ben.number("look :party:"), format!("emo:{}", e.media_id), true));
+    ann.until("the reaction arrives", |a| messages(a).first().is_some_and(|m| m.reactions.len() == 1));
+
+    // Only its maker and admins can remove it. Then its name is only a word again.
+    ann.does(Message::RemoveEmoji(e.id));
+    ben.until("it is gone", |a| known(a) == 0);
+    assert!(ben.sees("look :party:"));
+    ben.does(Message::RemoveEmoji(e.id));
+    ben.until("no such emoji", |a| a.note.as_deref() == Some("No such emoji."));
+}
+
+#[test]
+fn sending_a_gif_again() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let dir = Folder::new("gif");
+    let now = ann.home().now.unwrap();
+    ann.does(Message::Attach(now, vec![dir.file("dance.gif", &gif(60, 40, &[100, 100]))]));
+    ann.until("it is attached", |a| a.home.as_ref().unwrap().drafts.get(&now).is_some_and(|d| d.files.len() == 1));
+    ann.does(Message::Send);
+    ben.until("Ben sees it move", |a| a.home.as_ref().unwrap().moving);
+
+    ben.writes("half a thought");
+    ben.does(Message::Reply(messages(&ben.app)[0].id));
+    ben.click("GIF");
+    ben.until("the GIFs of this place are there", |a| a.home.as_ref().unwrap().search.found.len() == 1);
+    ben.until("search is off here", |a| a.home.as_ref().unwrap().search.can == Some(false));
+    assert!(ben.sees("GIFs sent here before"));
+    let g = ben.home().search.found[0].clone();
+    ben.does(Message::SendGif(g));
+    ann.until("it arrives", |a| messages(a).len() == 2);
+    let sent = messages(&ann.app)[1];
+    assert!(sent.reply_to.is_some() && sent.attachment.as_ref().unwrap().mime.as_deref() == Some("image/gif"));
+    assert_eq!(ben.home().drafts[&now].text.text().trim_end(), "half a thought");
+    assert!(ben.home().panel.is_none());
+}
+
+/// Uses the internet: a GIF from Giphy is copied to the server.
+#[test]
+#[ignore = "asks Giphy for a GIF"]
+fn a_gif_from_giphy() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let url = "https://i.giphy.com/3o7abKhOpu0NwenH3O.gif".to_owned();
+    ann.does(Message::SendGif(Gif::Giphy { title: "A test".into(), preview_url: url.clone(), url }));
+    ann.until("it is sent", |a| messages(a).len() == 1);
+    assert_eq!(messages(&ann.app)[0].attachment.as_ref().unwrap().name.as_deref(), Some("A test.gif"));
+    ann.until("it moves", |a| a.home.as_ref().unwrap().moving);
 }
 
 /// Draws the interface to files, without a window: `CHAT_LOOK=<folder> ICED_TEST_BACKEND=tiny-skia`.
@@ -472,6 +604,32 @@ fn pictures_of_writing() {
         assert!(ui.snapshot(&Theme::Light).unwrap().matches_image(to.join(name)).unwrap(), "remove the old pictures first");
     };
     look(&ann, "actions", Some("Cabin is booked for Friday"));
+    if let Ok(pictures) = std::env::var("CHAT_LOOK_EMOJI") {
+        for (i, f) in std::fs::read_dir(pictures).unwrap().enumerate() {
+            ann.does(Message::NewEmoji(Some(f.unwrap().path())));
+            ann.until("it can be named", |a| matches!(a.home.as_ref().unwrap().panel, Some(Panel::Naming { .. })));
+            look(&ann, &format!("naming{i}"), None);
+            ann.does(Message::MakeEmoji);
+            ann.until("it is made", |a| a.home.as_ref().unwrap().emojis.len() == i + 1);
+        }
+        let name = |i: usize| ann.home().emojis[i].name.clone();
+        let (a, b) = (name(0), name(1));
+        ann.says(&format!("We made it :{a}: see you at the :{b}: later"));
+        ann.says(&format!(":{a}: :{b}:"));
+        ann.does(Message::Attach(now, vec![dir.file("dance.gif", &gif(300, 200, &[100, 100]))]));
+        ann.until("it is attached", |a| a.home.as_ref().unwrap().drafts.get(&now).is_some_and(|d| d.files.len() == 1));
+        ann.does(Message::Send);
+        ben.until("all arrive", |a| messages(a).len() == 5);
+        ben.does(Message::ShowEmoji);
+        let end = Instant::now() + Duration::from_secs(2);
+        ben.until("the pictures are there", |_| Instant::now() > end);
+        look(&ben, "emoji", None);
+        ben.does(Message::ShowGifs);
+        ben.until("GIFs", |a| !a.home.as_ref().unwrap().search.found.is_empty());
+        ben.app.home.as_mut().unwrap().search.can = Some(true);
+        look(&ben, "gifs", None);
+        ben.does(Message::ClosePanel);
+    }
     ben.does(Message::Ask(Some((first, Asking::React))));
     look(&ben, "react", None);
     ben.does(Message::Reply(first));
@@ -587,7 +745,7 @@ fn days_are_named() {
 #[test]
 #[ignore]
 fn a_real_call_through_the_server() {
-    let voice = chat_server::voice::VoiceConfig { api_key: "dev".into(), api_secret: "only-for-trying-things-out-on-one-computer".into(), public_url: None, livekit_port: 7880 };
+    let voice = bunker_server::voice::VoiceConfig { api_key: "dev".into(), api_secret: "only-for-trying-things-out-on-one-computer".into(), public_url: None, livekit_port: 7880 };
     let (rt, at) = server(Some(voice));
     let mut ann = Person::joins(&rt, &at, "ann");
     let mut ben = Person::joins(&rt, &at, "ben");
@@ -610,4 +768,133 @@ fn a_real_call_through_the_server() {
     ann.until("Ann is alone", |a| a.call.as_ref().is_some_and(|c| c.people.len() == 1));
     ann.does(Message::SignOut);
     ben.until("Ann's place is empty", |a| a.home.as_ref().unwrap().voice.is_empty());
+}
+
+#[test]
+fn an_admin_looks_after_the_server_from_the_app() {
+    use desk::{Act, Tab};
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    assert!(!ben.sees("Dashboard"), "only admins have it");
+    ben.does(Message::Desk(Act::Go(Tab::Overview)));
+    assert!(ben.app.view == View::Chat);
+    // The tab's content is there once this shows
+    fn open(p: &mut Person, tab: Tab, shows: &str) {
+        p.does(Message::Desk(Act::Go(tab)));
+        let end = Instant::now() + Duration::from_secs(15);
+        while !p.sees(shows) {
+            assert!(Instant::now() < end, "{tab:?} never shows {shows:?}. Note: {:?}", p.app.note);
+            let step = Instant::now() + Duration::from_millis(30);
+            p.until("a moment", |_| Instant::now() > step);
+        }
+    }
+    let noted = |p: &mut Person, what: &'static str| {
+        p.until(what, |a| a.note.as_deref() == Some(what));
+        p.click("Close");
+    };
+    ann.click("Dashboard");
+    open(&mut ann, Tab::Overview, "Who can connect");
+
+    // Something that hurts asks first
+    open(&mut ann, Tab::Channels, "lounge");
+    ann.does(Message::Desk(Act::Type("newName", "trips".into())));
+    ann.does(Message::Desk(Act::Type("newTopic", "Where to?".into())));
+    let make = |p: &mut Person| p.uses(|ui| {
+        let at = ui.find("NEW CHANNEL").unwrap().bounds();
+        // The buttons are drawn, so they are found by where they are
+        ui.point_at(iced::Point::new(at.x + 50., at.y + 165.));
+        ui.simulate(iced_test::simulator::click());
+    });
+    make(&mut ann);
+    noted(&mut ann, "The channel is there");
+    ben.until("Ben has the channel", |a| a.home.as_ref().unwrap().channels.iter().any(|c| c.name == "trips"));
+
+    // Settings: a wrong one is refused and what was typed stays; a right one counts at once
+    open(&mut ann, Tab::Settings, "WHO CAN CONNECT");
+    let save = |p: &mut Person, key: &'static str, value: &str| {
+        p.does(Message::Desk(Act::Type(key, value.into())));
+        p.does(Message::Desk(Act::Do(desk::set(serde_json::json!({ key: value })))));
+    };
+    save(&mut ann, "maxUploadMb", "lots");
+    noted(&mut ann, "The biggest file is a whole number of MB. 0 means no limit.");
+    save(&mut ann, "name", "Night shift");
+    noted(&mut ann, "Saved");
+    assert_eq!(ann.app.title(), "Night shift");
+    assert_eq!(ann.home().desk.typed["maxUploadMb"], "lots");
+
+    // A code for one person works once
+    open(&mut ann, Tab::Invites, "FOR ONE PERSON");
+    assert!(ann.sees(INVITE));
+    ann.does(Message::Desk(Act::Do(desk::act(reqwest::Method::POST, "admin/invites", serde_json::Value::Null, ""))));
+    ann.until("a code", |a| !a.home.as_ref().unwrap().desk.codes.is_empty());
+    let code = ann.home().desk.codes[0].clone();
+    for (name, works) in [("cat", true), ("dan", false)] {
+        let mut p = Person::at(&rt, &at);
+        p.does(Message::NewHere);
+        for m in [Message::User(name.into()), Message::Pass("correct horse".into()), Message::Invite(code.clone()), Message::Enter] {
+            p.does(m);
+        }
+        p.until("an answer", |a| !a.gate.busy);
+        assert_eq!(p.app.home.is_some(), works, "{name}");
+    }
+
+    // Turning an account off signs its person out, after a second question
+    open(&mut ann, Tab::People, "ben");
+    let id = ben.home().s.me;
+    ann.does(Message::Desk(Act::Open(id)));
+    ann.click("Turn account off");
+    assert!(ann.sees("ben will be signed out and can't come back until you turn it on."));
+    assert!(ben.app.home.is_some());
+    ann.click("Cancel");
+    assert!(!ann.sees("ben will be signed out and can't come back until you turn it on."));
+    ann.click("Turn account off");
+    let sure = ann.home().desk.sure.clone().unwrap();
+    ann.does(Message::Desk(Act::Do(sure)));
+    noted(&mut ann, "Saved");
+    ben.until("Ben is out", |a| a.home.is_none());
+    open(&mut ann, Tab::Activity, "ann turned off the account of ben");
+    ann.does(Message::People);
+    assert!(ann.app.view == View::Chat && ann.app.people, "the list of people is next to the chat");
+}
+
+/// Draws every part of the dashboard: `CHAT_LOOK=<folder> ICED_TEST_BACKEND=tiny-skia`.
+#[test]
+#[ignore = "makes pictures to look at"]
+fn pictures_of_the_dashboard() {
+    use desk::{Act, Tab};
+    let to = PathBuf::from(std::env::var("CHAT_LOOK").expect("CHAT_LOOK is a folder"));
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let ben = Person::joins(&rt, &at, "ben").home().s.me;
+    let general = ann.home().now.unwrap();
+    let show = |ann: &mut Person, tab: Tab, name: &str, more: Vec<Act>, height: f32| {
+        ann.does(Message::Desk(Act::Go(tab)));
+        ann.until("it is there", |a| a.home.as_ref().unwrap().desk.got.len() > 0);
+        for m in more {
+            ann.does(Message::Desk(m));
+        }
+        let end = Instant::now() + Duration::from_millis(500);
+        ann.until("it settles", |a| Instant::now() > end && !a.home.as_ref().unwrap().desk.busy);
+        ann.app.note = None;
+        look(&to, name, &ann.app, height);
+    };
+    show(&mut ann, Tab::Overview, "d-overview", vec![], 800.);
+    let off = desk::act(reqwest::Method::PUT, format!("users/{ben}/disabled"), serde_json::json!({ "disabled": true }), "Saved");
+    show(&mut ann, Tab::People, "d-people", vec![Act::Open(ben), Act::Sure(Some(off))], 800.);
+    show(&mut ann, Tab::Invites, "d-invites", vec![Act::Do(desk::act(reqwest::Method::POST, "admin/invites", serde_json::Value::Null, ""))], 800.);
+    show(&mut ann, Tab::Channels, "d-channels", vec![Act::Open(general)], 800.);
+    show(&mut ann, Tab::Settings, "d-settings", vec![Act::Open(-1)], 1700.);
+    ann.app.dark = true;
+    show(&mut ann, Tab::Activity, "d-activity", vec![], 800.);
+}
+
+fn look(to: &std::path::Path, name: &str, app: &App, height: f32) {
+    let settings = iced::Settings {
+        fonts: vec![include_bytes!("../fonts/wide.ttf").into(), include_bytes!("../fonts/text.ttf").into(), include_bytes!("../fonts/text-bold.ttf").into(), include_bytes!("../fonts/mono.ttf").into()],
+        default_font: TEXT,
+        ..Default::default()
+    };
+    let mut ui = iced_test::Simulator::with_size(settings, (1280., height), app.view());
+    assert!(ui.snapshot(&Theme::Light).unwrap().matches_image(to.join(name)).unwrap(), "remove the old pictures first");
 }

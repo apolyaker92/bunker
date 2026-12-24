@@ -4,7 +4,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 
@@ -19,7 +19,7 @@ use serde_json::json;
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 use tokio::sync::broadcast;
 
-use crate::{accounts::AuthUser, db::now_ms, AppState};
+use crate::{AppState, accounts::AuthUser, db::now_ms, settings::Settings};
 
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 const HISTORY_DEFAULT: i64 = 50;
@@ -47,23 +47,31 @@ pub(crate) fn internal(error: sqlx::Error) -> ApiError {
 pub struct Chat {
     pub db: SqlitePool,
     pub hub: Hub,
-    pub invite_code: String,
+    settings: RwLock<Arc<Settings>>,
+    /// Only one change to the settings at a time.
+    pub changing: tokio::sync::Mutex<()>,
+    /// The address to answer on is another one now.
+    pub moved: tokio::sync::Notify,
+    pub calls: crate::calls::Calls,
+    /// Lets someone set up a server that has no accounts yet.
+    pub setup_code: Mutex<Option<String>>,
+    pub setting_up: tokio::sync::Mutex<()>,
+    /// Where everything is kept. Tests have none.
+    pub data_dir: Option<std::path::PathBuf>,
     /// Where attachments are kept on disk.
     pub media_dir: std::path::PathBuf,
-    /// Messages and files older than this many days are deleted (0: never).
-    pub retention_days: i64,
-    /// Files over this many bytes need an admin's approval (0: never).
-    pub approval_bytes: u64,
-    /// Uploads stop when this many bytes arrive within the window (0: never).
-    pub burst_bytes: u64,
-    pub burst_window_ms: i64,
     /// Usernames (lowercase) that are owners: permanent admins nobody can demote.
     pub owners: Vec<String>,
     limiter: Mutex<Limiter>,
 }
 
 impl Chat {
+    #[cfg(test)]
     pub fn new(db: SqlitePool, invite_code: String) -> Self {
+        Self::with(db, Settings::plain(invite_code))
+    }
+
+    pub fn with(db: SqlitePool, settings: Settings) -> Self {
         // A private folder per instance until told otherwise (tests); the real
         // server sets it next to its database.
         let mut random = [0u8; 8];
@@ -72,15 +80,32 @@ impl Chat {
         Self {
             db,
             hub: Hub::new(),
-            invite_code,
+            settings: RwLock::new(Arc::new(settings)),
+            changing: Default::default(),
+            moved: Default::default(),
+            calls: Default::default(),
+            setup_code: Mutex::new(None),
+            setting_up: Default::default(),
+            data_dir: None,
             media_dir: std::env::temp_dir().join(format!("chat-media-{suffix}")),
-            retention_days: 0,
-            approval_bytes: 0,
-            burst_bytes: 0,
-            burst_window_ms: 60 * 60 * 1000,
             owners: Vec::new(),
             limiter: Mutex::new(Limiter::default()),
         }
+    }
+
+    /// The settings as they are now.
+    pub fn settings(&self) -> Arc<Settings> {
+        self.settings.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn set_settings(&self, new: Settings) {
+        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new);
+    }
+    #[cfg(test)]
+    pub fn having(self, f: impl FnOnce(&mut Settings)) -> Self {
+        let mut s = (*self.settings()).clone();
+        f(&mut s);
+        self.set_settings(s);
+        self
     }
 
     pub fn with_media_dir(mut self, dir: std::path::PathBuf) -> Self {
@@ -94,22 +119,6 @@ impl Chat {
             .map(|name| name.trim().to_lowercase())
             .filter(|name| !name.is_empty())
             .collect();
-        self
-    }
-
-    pub fn with_burst(mut self, bytes: u64, minutes: i64) -> Self {
-        self.burst_bytes = bytes;
-        self.burst_window_ms = minutes.max(1) * 60 * 1000;
-        self
-    }
-
-    pub fn with_approval_bytes(mut self, bytes: u64) -> Self {
-        self.approval_bytes = bytes;
-        self
-    }
-
-    pub fn with_retention_days(mut self, days: i64) -> Self {
-        self.retention_days = days;
         self
     }
 
@@ -511,7 +520,6 @@ mod edit_access_tests {
         let chat = Arc::new(Chat::new(db, "code".into()));
         let state = Arc::new(AppState {
             chat: chat.clone(),
-            voice: None,
         });
         assert_eq!(edit(&state, 2, "hello again").await, StatusCode::OK);
         sqlx::query("DELETE FROM server_members WHERE server_id=1 AND user_id=2")

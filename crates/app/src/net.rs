@@ -143,7 +143,7 @@ pub struct File {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reaction {
-    /// An emoji, or `gif:` or `stk:` and the id of a picture.
+    /// An emoji, or `gif:`, `stk:` or `emo:` and the id of a picture.
     pub emoji: String,
     pub user_ids: Vec<i64>,
 }
@@ -173,6 +173,46 @@ pub struct Choice {
 pub struct Page {
     pub messages: Vec<Msg>,
     pub has_more: bool,
+}
+
+/// An emoji someone made. In a message it is written as `:name:`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Emoji {
+    pub id: i64,
+    pub name: String,
+    pub media_id: String,
+    pub created_by: i64,
+}
+
+/// A GIF to choose: one that is on the server already, or one Giphy has.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum Gif {
+    Here { media_id: String },
+    Giphy { title: String, preview_url: String, url: String },
+}
+
+impl Gif {
+    /// Where its small picture is.
+    pub fn preview(&self) -> String {
+        match self {
+            Gif::Here { media_id } => format!("media/{media_id}"),
+            Gif::Giphy { preview_url, .. } => preview_url.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Gifs {
+    pub gifs: Vec<Gif>,
+    /// Where the next ones start.
+    pub next: Option<i64>,
+}
+
+/// Only Giphy's own addresses are ever asked for a picture that is not on the server.
+fn at_giphy(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.port().is_none() && u.host_str().is_some_and(|h| h.ends_with(".giphy.com")))
 }
 
 /// Where someone is talking. No channel means nowhere.
@@ -212,6 +252,8 @@ pub enum Live {
     Presence { user_id: i64, online: bool },
     Profile { user_id: i64, avatar_at: Option<i64> },
     UserUpdate { user_id: i64, display_name: Option<String>, disabled: Option<bool>, role: Option<String> },
+    Emoji { emoji: Emoji },
+    EmojiDelete { id: i64 },
     Voice(Voice),
     VoiceAdmin { action: String, user_id: i64 },
     Channel {},
@@ -243,6 +285,8 @@ pub struct Post {
     pub text: String,
     pub reply: Option<i64>,
     pub files: Vec<Attached>,
+    /// Goes instead of a file.
+    pub gif: Option<Gif>,
 }
 
 /// How sending or saving is going.
@@ -271,6 +315,18 @@ impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Session of {} at {}", self.me, self.base)
     }
+}
+
+/// Opens a page in the browser. Only addresses that are written in this program come here.
+pub fn browse(url: &'static str) -> std::io::Result<()> {
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else {
+        ("xdg-open", &[])
+    };
+    std::process::Command::new(program).args(args).arg(url).spawn().map(drop)
 }
 
 /// A computer at home or on a private network, where a certificate is rarely possible.
@@ -346,9 +402,34 @@ pub async fn enter(server: String, user: String, pass: String, invite: Option<St
     Ok(Session { base: base.into(), token: done.token.into(), me: done.user.id, title: health.name, approval: health.approval })
 }
 
+/// What the server says about a file it took.
+#[derive(Deserialize)]
+struct Stored {
+    id: String,
+}
+
 impl Session {
     pub fn request(&self, method: Method, path: &str) -> RequestBuilder {
         HTTP.request(method, format!("{}/api/{path}", self.base)).bearer_auth(&self.token)
+    }
+
+    /// Asks for anything, for the dashboard.
+    pub async fn act(&self, method: Method, path: &str, body: Value) -> Answer<Value> {
+        let r = self.request(method, path);
+        ask(if body.is_null() { r } else { r.json(&body) }).await
+    }
+    /// The address other people use too, when the server is on the internet.
+    pub fn public(&self) -> Option<String> {
+        self.base.strip_prefix("https://").map(str::to_owned)
+    }
+    /// The server is on another computer, and not behind a proxy.
+    pub fn far(&self) -> bool {
+        let here = |u: Url| u.host_str().is_some_and(|h| h == "localhost" || h.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+        self.public().is_none() && !Url::parse(&self.base).is_ok_and(here)
+    }
+    /// Our address for the server after it moved to another port. `None` if we reach it some other way.
+    pub fn at_port(&self, old: &str, new: &str) -> Option<String> {
+        self.base.strip_prefix("http://")?.strip_suffix(old)?.strip_suffix(':').map(|host| format!("{host}:{new}"))
     }
 
     pub async fn sign_out(self) {
@@ -383,9 +464,11 @@ impl Session {
         iced::stream::channel(16, async move |mut out: Sender<Step>| {
             let mut before = 0;
             loop {
-                let id = match post.files.first() {
-                    Some(f) => self.upload(f, before, &mut out).await.map(Some),
-                    None => Ok(None),
+                let id = match (&post.gif, post.files.first()) {
+                    (Some(Gif::Here { media_id }), _) => Ok(Some(media_id.clone())),
+                    (Some(Gif::Giphy { title, url, .. }), _) => self.copy(title, url).await.map(Some),
+                    (None, Some(f)) => self.upload(f, before, &mut out).await.map(Some),
+                    (None, None) => Ok(None),
                 };
                 let sent = match id {
                     Ok(id) => {
@@ -408,12 +491,48 @@ impl Session {
             }
         })
     }
+    /// Puts a GIF from Giphy on the server, so that nobody else has to go to Giphy to see it.
+    async fn copy(&self, title: &str, url: &str) -> Answer<String> {
+        let gif = self.clone().picture(url.into()).await.ok_or("Can't get that GIF from Giphy.")?;
+        let name = format!("{}.gif", if title.trim().is_empty() { "gif" } else { title.trim() });
+        let r = self.request(Method::POST, "media").query(&[("name", name)]).timeout(STALL);
+        ask::<Stored>(r.body(gif)).await.map(|s| s.id)
+    }
+    pub async fn emojis(self) -> Answer<Vec<Emoji>> {
+        #[derive(Deserialize)]
+        struct Emojis {
+            emojis: Vec<Emoji>,
+        }
+        ask::<Emojis>(self.request(Method::GET, "emojis")).await.map(|a| a.emojis)
+    }
+    pub async fn make_emoji(self, name: String, picture: Vec<u8>) -> Answer<Emoji> {
+        ask(self.request(Method::POST, "emojis").query(&[("name", name)]).body(picture)).await
+    }
+    pub async fn remove_emoji(self, id: i64) -> Answer<()> {
+        ask::<Value>(self.request(Method::DELETE, &format!("emojis/{id}"))).await.map(drop)
+    }
+    /// Whether this server can search Giphy.
+    pub async fn can_search(self) -> Answer<bool> {
+        #[derive(Deserialize)]
+        struct Setup {
+            search: bool,
+        }
+        ask::<Setup>(self.request(Method::GET, "gifs/config")).await.map(|s| s.search)
+    }
+    /// What Giphy has for some words, or without words what was sent here before.
+    pub async fn gifs(self, words: String, from: Option<i64>) -> Answer<Gifs> {
+        let (path, place) = if words.is_empty() { ("gifs/shared", "before") } else { ("gifs/search", "offset") };
+        let mut r = self.request(Method::GET, path);
+        if !words.is_empty() {
+            r = r.query(&[("q", words)]);
+        }
+        if let Some(from) = from {
+            r = r.query(&[(place, from)]);
+        }
+        ask(r).await
+    }
     /// Sends a file from the disk as it is read, and answers with its id on the server.
     async fn upload(&self, f: &Attached, before: u64, out: &mut Sender<Step>) -> Answer<String> {
-        #[derive(Deserialize)]
-        struct Stored {
-            id: String,
-        }
         let unreadable = || Fail::from(format!("Can't read {}.", f.name));
         let file = tokio::fs::File::open(&f.path).await.map_err(|_| unreadable())?;
         let (tell, mut told) = tokio::sync::watch::channel((0, true));
@@ -508,7 +627,9 @@ impl Session {
     }
     /// A picture's file, unless it is missing or too big.
     pub async fn picture(self, path: String) -> Option<Vec<u8>> {
-        let mut answer = self.request(Method::GET, &path).send().await.ok()?.error_for_status().ok()?;
+        // Our session is only for our server
+        let r = if at_giphy(&path) { HTTP.get(&path) } else { self.request(Method::GET, &path) };
+        let mut answer = r.send().await.ok()?.error_for_status().ok()?;
         let mut all = Vec::new();
         while let Some(part) = answer.chunk().await.ok()? {
             all.extend_from_slice(&part);
@@ -693,6 +814,21 @@ mod tests {
         for typed in ["", "ftp://x", "file:///c:/x", "http://", "two words", "http://me@evil.example"] {
             assert!(address(typed).is_err(), "{typed}");
         }
+    }
+
+    #[test]
+    fn pictures_from_elsewhere_are_only_giphys() {
+        for good in ["https://media3.giphy.com/a/200.gif", "https://i.giphy.com/x.gif"] {
+            assert!(at_giphy(good), "{good}");
+        }
+        for bad in ["http://i.giphy.com/x", "https://giphy.com.evil.example/x", "https://evilgiphy.com/x", "https://i.giphy.com:8443/x", "https://127.0.0.1/x", "media/abc", ""] {
+            assert!(!at_giphy(bad), "{bad}");
+        }
+        let read = |s| serde_json::from_str::<Gifs>(s).unwrap();
+        let all = read(r#"{"gifs":[{"mediaId":"ab","size":1,"by":"ann","at":5,"favorite":false}],"next":5}"#);
+        assert!(matches!(&all.gifs[0], Gif::Here { media_id } if media_id == "ab"));
+        let all = read(r#"{"gifs":[{"id":"x","title":"cat","previewUrl":"https://i.giphy.com/s","url":"https://i.giphy.com/l"}],"next":null}"#);
+        assert_eq!(all.gifs[0].preview(), "https://i.giphy.com/s");
     }
 
     #[test]

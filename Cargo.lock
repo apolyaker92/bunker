@@ -615,6 +615,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "bunker"
+version = "0.1.0"
+dependencies = [
+ "bunker-server",
+ "chrono",
+ "iced",
+ "iced_test",
+ "image",
+ "livekit",
+ "livekit-api",
+ "png",
+ "reqwest",
+ "rfd",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+]
+
+[[package]]
+name = "bunker-server"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64 0.23.1",
+ "futures-util",
+ "jsonwebtoken",
+ "rand 0.10.3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tower",
+]
+
+[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -741,48 +783,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "chat-app"
-version = "0.1.0"
-dependencies = [
- "chat-server",
- "chrono",
- "iced",
- "iced_test",
- "image",
- "livekit",
- "livekit-api",
- "png",
- "reqwest",
- "rfd",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.29.0",
-]
-
-[[package]]
-name = "chat-server"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "base64 0.23.1",
- "futures-util",
- "jsonwebtoken",
- "rand 0.10.3",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "sqlx",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tokio-util",
- "tower",
 ]
 
 [[package]]

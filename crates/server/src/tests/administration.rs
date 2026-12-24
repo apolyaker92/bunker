@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn an_admin_sets_a_forgotten_password() {
@@ -6,7 +7,6 @@ async fn an_admin_sets_a_forgotten_password() {
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (alice, alice_id) = register(&app, "alice").await; // admin
     let (bob, bob_id) = register(&app, "bob").await;
@@ -59,7 +59,6 @@ async fn an_admin_changes_a_display_name() {
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_owners(vec!["alice".into()]));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (alice, alice_id) = register(&app, "alice").await; // owner
     let (bob, bob_id) = register(&app, "bob").await;
@@ -125,7 +124,6 @@ async fn statuses_timeouts_and_the_admin_log() {
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (alice, alice_id) = register(&app, "alice").await; // admin
     let (bob, bob_id) = register(&app, "bob").await;
@@ -326,7 +324,6 @@ async fn the_owner_keeps_admin_whatever_other_admins_do() {
     let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_owners(vec!["Carol".into()]));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (alice, alice_id) = register(&app, "alice").await; // the first account: an ordinary admin
     let (bob, bob_id) = register(&app, "bob").await;
@@ -426,3 +423,81 @@ async fn the_owner_keeps_admin_whatever_other_admins_do() {
     assert_eq!(me["user"]["owner"], false);
 }
 
+
+#[tokio::test]
+async fn a_new_server_is_set_up_once_with_the_code_from_its_window() {
+    let state = chat_state().await;
+    let app = router(state.clone());
+    let setup = |code: &str, name: &str| {
+        let body = json!({"code": code, "name": "Friends", "username": name, "password": "correct horse", "others": true});
+        let app = app.clone();
+        async move { call(&app, "POST", "/api/setup", None, Some(body)).await }
+    };
+    // Without a code from the window nobody can, not even with an empty one
+    assert_eq!(setup("", "eve").await.0, StatusCode::FORBIDDEN);
+    let code = setup::offer(&state.chat).await.unwrap();
+    assert_eq!(call(&app, "GET", "/api/setup", None, None).await.1["needed"], true);
+    assert_eq!(setup("AAAA-AAAA-AAAA-AAAA", "eve").await.0, StatusCode::FORBIDDEN);
+    // A name that is refused leaves the code usable
+    assert_eq!(setup(&code, "x").await.0, StatusCode::BAD_REQUEST);
+    let (one, two) = tokio::join!(setup(&code, "ann"), setup(&code.to_lowercase(), "eve"));
+    assert_eq!([one.0, two.0].iter().filter(|s| **s == StatusCode::OK).count(), 1);
+    let ann = if one.0 == StatusCode::OK { one.1 } else { two.1 };
+    let token = ann["token"].as_str().unwrap().to_owned();
+    assert_eq!((&ann["user"]["role"], &ann["problem"]), (&"admin".into(), &Value::Null));
+    assert_eq!(call(&app, "GET", "/api/setup", None, None).await.1["needed"], false);
+    assert_eq!(setup(&code, "eve").await.0, StatusCode::FORBIDDEN);
+    assert!(setup::offer(&state.chat).await.is_none());
+
+    let (_, health) = call(&app, "GET", "/health", None, None).await;
+    assert_eq!(health["name"], "Friends");
+    assert!(state.chat.settings().other_computers());
+    // Whoever set it up stays the owner after a restart
+    moderation::apply_owners(&state.chat).await;
+    let (_, users) = call(&app, "GET", "/api/users", Some(&token), None).await;
+    assert_eq!(users["users"][0]["owner"], true);
+}
+
+#[tokio::test]
+async fn admins_change_settings_and_invites_and_secrets_stay_inside() {
+    let state = chat_state().await;
+    let app = router(state.clone());
+    let (admin, _) = register(&app, "alice").await;
+    let (bob, _) = register(&app, "bob").await;
+    for (method, path) in [("GET", "overview"), ("GET", "settings"), ("PATCH", "settings"), ("POST", "calls"), ("POST", "invite-code"), ("POST", "invites"), ("DELETE", "invites")] {
+        let body = (method == "PATCH").then(|| json!({"name": "Mine"}));
+        assert_eq!(call(&app, method, &format!("/api/admin/{path}"), Some(&bob), body).await.0, StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let set = |body: Value| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move { call(&app, "PATCH", "/api/admin/settings", Some(&admin), Some(body)).await }
+    };
+    let (status, shown) = set(json!({"name": "Night shift", "maxUploadMb": 1, "giphyKeys": "giphy-secret", "livekitKeys": "key: livekit-secret"})).await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert!(!shown.to_string().contains("secret"), "{shown}");
+    assert_eq!((&shown["calls"], &shown["giphyKeys"]), (&true.into(), &1.into()));
+    // They count at once
+    assert_eq!(call(&app, "GET", "/api/gifs/config", Some(&bob), None).await.1["search"], true);
+    assert_eq!(call(&app, "GET", "/health", None, None).await.1["voice"], true);
+    assert_eq!(raw(&app, "POST", "/api/media", Some(&bob), vec![0; 1 << 21]).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(set(json!({"retentionDays": "soon"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(set(json!({"founder": 1})).await.0, StatusCode::BAD_REQUEST);
+    // Nor are they in the log
+    let (_, log) = call(&app, "GET", "/api/admin/audit", Some(&admin), None).await;
+    assert!(log.to_string().contains("giphyKeys") && !log.to_string().contains("secret"), "{log}");
+
+    let join = |name: &'static str, code: String| {
+        let app = app.clone();
+        async move { call(&app, "POST", "/api/auth/register", None, Some(json!({"username": name, "password": "correct horse", "inviteCode": code}))).await.0 }
+    };
+    let code = || async { call(&app, "POST", "/api/admin/invites", Some(&admin), None).await.1["code"].as_str().unwrap().to_owned() };
+    let (used, cancelled) = (code().await, code().await);
+    assert_eq!(join("carol", used.clone()).await, StatusCode::OK);
+    assert_eq!(join("dave", used).await, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "GET", "/api/admin/overview", Some(&admin), None).await.1["openInvites"], 1);
+    assert_eq!(call(&app, "DELETE", "/api/admin/invites", Some(&admin), None).await.0, StatusCode::OK);
+    assert_eq!(join("dave", cancelled).await, StatusCode::FORBIDDEN);
+    assert_eq!(set(json!({"inviteCode": "a-brand-new-code"})).await.0, StatusCode::OK);
+    assert_eq!(join("dave", CODE.into()).await, StatusCode::FORBIDDEN);
+    assert_eq!(join("dave", "a-brand-new-code".into()).await, StatusCode::OK);
+}

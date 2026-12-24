@@ -51,7 +51,7 @@ pub async fn allowed_size(
     user: &AuthUser,
     approval: Option<i64>,
 ) -> Result<(u64, bool), ApiError> {
-    if user.role == "admin" || chat.approval_bytes == 0 {
+    if user.role == "admin" || chat.settings().approval_bytes == 0 {
         return Ok((u64::MAX, false));
     }
     if let Some(id) = approval {
@@ -61,12 +61,12 @@ pub async fn allowed_size(
             return Ok((
                 approved
                     .saturating_add(SLACK_BYTES)
-                    .max(chat.approval_bytes),
+                    .max(chat.settings().approval_bytes),
                 true,
             ));
         }
     }
-    Ok((chat.approval_bytes, false))
+    Ok((chat.settings().approval_bytes, false))
 }
 
 /// Claims an approval for one upload, atomically: only the first caller
@@ -114,8 +114,8 @@ pub async fn request_upload(
 ) -> ApiResult<Value> {
     let chat = chat(&state);
     if user.role == "admin"
-        || chat.approval_bytes == 0
-        || request.size.max(0) as u64 <= chat.approval_bytes
+        || chat.settings().approval_bytes == 0
+        || request.size.max(0) as u64 <= chat.settings().approval_bytes
     {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,

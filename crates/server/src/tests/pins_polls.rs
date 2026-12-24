@@ -4,10 +4,9 @@ use serde_json::json;
 #[tokio::test]
 async fn pins_are_copies_that_only_admins_can_change_and_outlive_retention() {
     let db = db::open_memory().await.unwrap();
-    let chat = Arc::new(chat::Chat::new(db.clone(), CODE.into()).with_retention_days(30));
+    let chat = Arc::new(chat::Chat::new(db.clone(), CODE.into()).having(|s| s.retention_days = 30));
     let app = router(Arc::new(AppState {
         chat: chat.clone(),
-        voice: None,
     }));
     let (admin, _) = register(&app, "pinadmin").await;
     let (bob, _) = register(&app, "pinbob").await;

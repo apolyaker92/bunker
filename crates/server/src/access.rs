@@ -391,7 +391,6 @@ mod dm_tests {
             .unwrap();
         Arc::new(AppState {
             chat: Arc::new(Chat::new(db, "code".into())),
-            voice: None,
         })
     }
 

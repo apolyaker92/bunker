@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 const SECRET: &str = "a-long-test-secret-value-1234567890";
 
 async fn voice_app() -> (Router, Arc<chat::Chat>) {
-    let chat = Arc::new(chat::Chat::new(db::open_memory().await.unwrap(), CODE.into()));
     let voice = voice::VoiceConfig { api_key: "devkey".into(), api_secret: SECRET.into(), public_url: None, livekit_port: 7880 };
-    (router(Arc::new(AppState { chat: chat.clone(), voice: Some(voice) })), chat)
+    let chat = Arc::new(chat::Chat::new(db::open_memory().await.unwrap(), CODE.into()).having(|s| s.voice = Some(voice)));
+    (router(Arc::new(AppState { chat: chat.clone() })), chat)
 }
 
 async fn channel(app: &Router, token: &str, kind: &str) -> i64 {
