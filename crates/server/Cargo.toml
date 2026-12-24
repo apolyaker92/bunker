@@ -1,0 +1,25 @@
+[package]
+name = "chat-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+argon2 = "0.6.0"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23.1"
+futures-util = "0.3.34"
+jsonwebtoken = { version = "10.3.0", default-features = false, features = ["rust_crypto", "use_pem"] }
+rand = "0.10.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.0"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "fs", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.30.0"
+tower = { version = "0.5", features = ["util"] }

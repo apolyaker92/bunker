@@ -1,0 +1,11 @@
+# A LiveKit server for trying calls on one computer:
+#   livekit-server --config deploy/livekit.dev.yaml
+# Joining only works from this computer. Sound and video use its normal network address, because
+# WebRTC skips the loopback one. The key below is public: never use it anywhere else.
+port: 7880
+bind_addresses: ["127.0.0.1"]
+rtc:
+  tcp_port: 0
+  udp_port: 7882
+keys:
+  dev: only-for-trying-things-out-on-one-computer

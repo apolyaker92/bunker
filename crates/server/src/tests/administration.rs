@@ -1,0 +1,428 @@
+use super::*;
+
+#[tokio::test]
+async fn an_admin_sets_a_forgotten_password() {
+    let pool = db::open_memory().await.unwrap();
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
+    let app = router(Arc::new(AppState {
+        chat: chat.clone(),
+        voice: None,
+    }));
+    let (alice, alice_id) = register(&app, "alice").await; // admin
+    let (bob, bob_id) = register(&app, "bob").await;
+    let set = |token: String, target: i64, password: &'static str| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "PUT",
+                &format!("/api/admin/users/{target}/password"),
+                Some(&token),
+                Some(serde_json::json!({ "newPassword": password })),
+            )
+            .await
+            .0
+        }
+    };
+    // Only an admin; not for yourself; not too short.
+    assert_eq!(set(bob.clone(), alice_id, "a brand new one").await, StatusCode::FORBIDDEN);
+    assert_eq!(set(alice.clone(), alice_id, "a brand new one").await, StatusCode::BAD_REQUEST);
+    assert_eq!(set(alice.clone(), bob_id, "short").await, StatusCode::BAD_REQUEST);
+    assert_eq!(set(alice.clone(), 9999, "a brand new one").await, StatusCode::NOT_FOUND);
+    // Bob can't sign in with a new password until it is set, and his old session ends with it.
+    let login = |password: &'static str| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/auth/login",
+                None,
+                Some(serde_json::json!({ "username": "bob", "password": password })),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(login("a brand new one").await, StatusCode::UNAUTHORIZED);
+    assert_eq!(set(alice.clone(), bob_id, "a brand new one").await, StatusCode::OK);
+    assert_eq!(login("a brand new one").await, StatusCode::OK);
+    assert_eq!(
+        call(&app, "GET", "/api/auth/me", Some(&bob), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn an_admin_changes_a_display_name() {
+    let pool = db::open_memory().await.unwrap();
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_owners(vec!["alice".into()]));
+    let app = router(Arc::new(AppState {
+        chat: chat.clone(),
+        voice: None,
+    }));
+    let (alice, alice_id) = register(&app, "alice").await; // owner
+    let (bob, bob_id) = register(&app, "bob").await;
+    let (_carol, carol_id) = register(&app, "carol").await;
+    moderation::apply_owners(&chat).await;
+    let rename =|token: String, target: i64, name: &'static str| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "PUT",
+                &format!("/api/admin/users/{target}/display-name"),
+                Some(&token),
+                Some(serde_json::json!({ "displayName": name })),
+            )
+            .await
+            .0
+        }
+    };
+    let name_of = |id: i64| {
+        let app = app.clone();
+        let token = alice.clone();
+        async move {
+            let (_, users) = call(&app, "GET", "/api/users", Some(&token), None).await;
+            users["users"]
+                .as_array()
+                .or(users.as_array())
+                .unwrap()
+                .iter()
+                .find(|u| u["id"] == id)
+                .unwrap()["displayName"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    // Only admins; a real name; a real person.
+    assert_eq!(rename(bob.clone(), carol_id, "Caz").await, StatusCode::FORBIDDEN);
+    assert_eq!(rename(alice.clone(), carol_id, "   ").await, StatusCode::BAD_REQUEST);
+    assert_eq!(rename(alice.clone(), 9999, "Nobody").await, StatusCode::NOT_FOUND);
+    assert_eq!(rename(alice.clone(), carol_id, "  Caz  ").await, StatusCode::OK);
+    assert_eq!(name_of(carol_id).await, "Caz");
+    // An admin who isn't an owner can rename members, but not an owner.
+    call(
+        &app,
+        "PUT",
+        &format!("/api/users/{bob_id}/role"),
+        Some(&alice),
+        Some(serde_json::json!({ "role": "admin" })),
+    )
+    .await;
+    assert_eq!(rename(bob.clone(), carol_id, "Carol").await, StatusCode::OK);
+    assert_eq!(rename(bob.clone(), alice_id, "Al").await, StatusCode::FORBIDDEN);
+    assert_eq!(name_of(alice_id).await, "alice");
+    // The owner can rename an admin.
+    assert_eq!(rename(alice.clone(), bob_id, "Bobby").await, StatusCode::OK);
+    assert_eq!(name_of(bob_id).await, "Bobby");
+}
+
+#[tokio::test]
+async fn statuses_timeouts_and_the_admin_log() {
+    let pool = db::open_memory().await.unwrap();
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()));
+    let app = router(Arc::new(AppState {
+        chat: chat.clone(),
+        voice: None,
+    }));
+    let (alice, alice_id) = register(&app, "alice").await; // admin
+    let (bob, bob_id) = register(&app, "bob").await;
+    let (carol, _) = register(&app, "carol").await;
+    let (_, list) = call(&app, "GET", "/api/channels", Some(&alice), None).await;
+    let general = list["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "text")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let path = format!("/api/channels/{general}/messages");
+
+    // Away and do-not-disturb are live, and anything else is refused.
+    let mut events = chat.hub.subscribe();
+    let put_status = |token: String, status: &'static str| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "PUT",
+                "/api/users/me/status",
+                Some(&token),
+                Some(serde_json::json!({ "status": status })),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(put_status(bob.clone(), "dnd").await, StatusCode::OK);
+    let event: serde_json::Value =
+        serde_json::from_str(events.try_recv().unwrap().as_str()).unwrap();
+    assert_eq!(event["type"], "status");
+    assert_eq!(event["status"], "dnd");
+    assert_eq!(
+        put_status(bob.clone(), "invisible").await,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, users) = call(&app, "GET", "/api/users", Some(&carol), None).await;
+    let bob_row = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == bob_id)
+        .unwrap()
+        .clone();
+    assert_eq!(bob_row["status"], "dnd");
+    assert_eq!(put_status(bob.clone(), "online").await, StatusCode::OK);
+    assert_eq!(chat.hub.status_of(bob_id), "online");
+
+    // Only an admin times someone out; admins and yourself are off limits.
+    let timeout = |token: String, target: i64, minutes: i64| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "PUT",
+                &format!("/api/users/{target}/timeout"),
+                Some(&token),
+                Some(serde_json::json!({ "minutes": minutes })),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        timeout(bob.clone(), bob_id, 10).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        timeout(alice.clone(), alice_id, 10).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        timeout(alice.clone(), bob_id, 99999).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, done) = timeout(alice.clone(), bob_id, 10).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(done["timeoutUntil"].as_i64().unwrap() > db::now_ms());
+
+    // A timed-out person can read but not post, edit, react or upload.
+    let say = |token: String| {
+        let app = app.clone();
+        let path = path.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                &path,
+                Some(&token),
+                Some(serde_json::json!({ "content": "hello" })),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(say(bob.clone()).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call(&app, "GET", &path, Some(&bob), None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        raw(
+            &app,
+            "POST",
+            "/api/media?name=a.bin",
+            Some(&bob),
+            vec![1, 2, 3]
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        say(carol.clone()).await,
+        StatusCode::OK,
+        "other people are unaffected"
+    );
+    // They know about it, and so do admins, but others do not see it.
+    let (_, me) = call(&app, "GET", "/api/auth/me", Some(&bob), None).await;
+    assert!(me["user"]["timeoutUntil"].as_i64().is_some());
+    let (_, as_admin) = call(&app, "GET", "/api/users", Some(&alice), None).await;
+    assert!(
+        as_admin["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == bob_id)
+            .unwrap()["timeoutUntil"]
+            .as_i64()
+            .is_some()
+    );
+    let (_, as_member) = call(&app, "GET", "/api/users", Some(&carol), None).await;
+    assert!(
+        as_member["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == bob_id)
+            .unwrap()["timeoutUntil"]
+            .is_null()
+    );
+
+    // Ending it restores everything.
+    assert_eq!(timeout(alice.clone(), bob_id, 0).await.0, StatusCode::OK);
+    assert_eq!(say(bob.clone()).await, StatusCode::OK);
+    // A timeout also runs out by itself.
+    sqlx::query("UPDATE users SET timeout_until = ? WHERE id = ?")
+        .bind(db::now_ms() - 1)
+        .bind(bob_id)
+        .execute(&chat.db)
+        .await
+        .unwrap();
+    assert_eq!(say(bob.clone()).await, StatusCode::OK);
+
+    // Admins' actions are logged, newest first, for admins only.
+    call(
+        &app,
+        "PUT",
+        &format!("/api/users/{bob_id}/role"),
+        Some(&alice),
+        Some(serde_json::json!({ "role": "admin" })),
+    )
+    .await;
+    call(
+        &app,
+        "PUT",
+        &format!("/api/users/{bob_id}/role"),
+        Some(&alice),
+        Some(serde_json::json!({ "role": "member" })),
+    )
+    .await;
+    let (status, log) = call(&app, "GET", "/api/admin/audit", Some(&alice), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = log["entries"].as_array().unwrap();
+    let actions: Vec<_> = entries
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(&actions[..2], ["role", "role"]);
+    assert!(actions.contains(&"timeout") && actions.contains(&"timeout_end"));
+    assert_eq!(entries[0]["actor"], "alice");
+    assert_eq!(entries[0]["target"], "bob");
+    assert_eq!(entries[0]["detail"], "member");
+    assert_eq!(
+        call(&app, "GET", "/api/admin/audit", Some(&bob), None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn the_owner_keeps_admin_whatever_other_admins_do() {
+    let pool = db::open_memory().await.unwrap();
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_owners(vec!["Carol".into()]));
+    let app = router(Arc::new(AppState {
+        chat: chat.clone(),
+        voice: None,
+    }));
+    let (alice, alice_id) = register(&app, "alice").await; // the first account: an ordinary admin
+    let (bob, bob_id) = register(&app, "bob").await;
+    // Signing up with an owner's name (any case) makes that account the owner.
+    let (carol, carol_id) = register(&app, "carol").await;
+    let (_, me) = call(&app, "GET", "/api/auth/me", Some(&carol), None).await;
+    assert_eq!(me["user"]["owner"], true);
+    assert_eq!(me["user"]["role"], "admin");
+    let (_, users) = call(&app, "GET", "/api/users", Some(&bob), None).await;
+    let row = |id: i64| {
+        users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row(carol_id)["owner"], true);
+    assert_eq!(row(alice_id)["owner"], false);
+
+    // Another admin cannot demote, disable or time out the owner...
+    let role = |token: String, target: i64, role: &'static str| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "PUT",
+                &format!("/api/users/{target}/role"),
+                Some(&token),
+                Some(serde_json::json!({ "role": role })),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(
+        role(alice.clone(), carol_id, "member").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &format!("/api/users/{carol_id}/disabled"),
+            Some(&alice),
+            Some(serde_json::json!({ "disabled": true }))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &format!("/api/users/{carol_id}/timeout"),
+            Some(&alice),
+            Some(serde_json::json!({ "minutes": 5 }))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    // ...nor can the owner give it up by accident.
+    assert_eq!(
+        role(carol.clone(), carol_id, "member").await,
+        StatusCode::FORBIDDEN
+    );
+    // The owner still has all the usual power, over ordinary admins too.
+    assert_eq!(role(carol.clone(), bob_id, "admin").await, StatusCode::OK);
+    assert_eq!(
+        role(bob.clone(), carol_id, "member").await,
+        StatusCode::FORBIDDEN,
+        "a new admin cannot touch the owner"
+    );
+    assert_eq!(
+        role(carol.clone(), alice_id, "member").await,
+        StatusCode::OK
+    );
+
+    // Owners are decided by the server's setting alone: with it gone, nobody is one.
+    sqlx::query("UPDATE users SET role = 'member' WHERE id = ?")
+        .bind(carol_id)
+        .execute(&chat.db)
+        .await
+        .unwrap();
+    moderation::apply_owners(&chat).await;
+    let (_, me) = call(&app, "GET", "/api/auth/me", Some(&carol), None).await;
+    assert_eq!(
+        me["user"]["role"], "admin",
+        "the setting restores the owner's admin"
+    );
+    let bare = chat::Chat::new(chat.db.clone(), CODE.into());
+    moderation::apply_owners(&bare).await;
+    let (_, me) = call(&app, "GET", "/api/auth/me", Some(&carol), None).await;
+    assert_eq!(me["user"]["owner"], false);
+}
+

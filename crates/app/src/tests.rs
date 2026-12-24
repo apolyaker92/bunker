@@ -1,0 +1,343 @@
+//! The real app against a real server: both run in this process, and the server listens on loopback
+//! with an empty database. What the app does is driven through its interface where that matters.
+
+use super::*;
+use iced::futures::StreamExt;
+use iced_test::runtime::{Action, task};
+use std::rc::Rc;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+const INVITE: &str = "invite-code-for-tests";
+
+/// The app of one person. Its background work goes on by itself and leaves what it has to say in `news`.
+struct Person {
+    app: App,
+    jobs: UnboundedSender<Action<Message>>,
+    news: UnboundedReceiver<Action<Message>>,
+    rt: Rc<Runtime>,
+}
+
+impl Person {
+    fn at(rt: &Rc<Runtime>, server: &str) -> Self {
+        let (app, _) = App::start(vec!["--silent".into(), "--server".into(), server.into()], None);
+        let (jobs, news) = unbounded_channel();
+        Self { app, jobs, news, rt: rt.clone() }
+    }
+    fn joins(rt: &Rc<Runtime>, server: &str, name: &str) -> Self {
+        let mut p = Self::at(rt, server);
+        p.click("I have an invite code");
+        for m in [Message::User(name.into()), Message::Pass("correct horse".into()), Message::Invite(INVITE.into()), Message::Enter] {
+            p.does(m);
+        }
+        p.until("the channels are there", |a| a.home.as_ref().is_some_and(|h| h.now.is_some_and(|id| h.logs[&id].fresh) && !h.users.is_empty()));
+        p
+    }
+    fn does(&mut self, m: Message) {
+        let rt = self.rt.clone();
+        let _inside = rt.enter();
+        if let Some(mut job) = task::into_stream(self.app.update(m)) {
+            let out = self.jobs.clone();
+            rt.spawn(async move {
+                while let Some(a) = job.next().await {
+                    if out.send(a).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    /// Uses the interface as it is now.
+    fn uses(&mut self, f: impl FnOnce(&mut iced_test::Simulator<'_, Message>)) {
+        let mut ui = iced_test::simulator(self.app.view());
+        f(&mut ui);
+        let sent: Vec<_> = ui.into_messages().collect();
+        for m in sent {
+            self.does(m);
+        }
+    }
+    fn click(&mut self, what: &str) {
+        self.uses(|ui| drop(ui.click(what).unwrap_or_else(|_| panic!("nothing says {what:?}"))));
+    }
+    fn sees(&mut self, what: &str) -> bool {
+        iced_test::simulator(self.app.view()).find(what).is_ok()
+    }
+    fn says(&mut self, text: &str) {
+        self.does(Message::Draft(text.into()));
+        self.does(Message::Send);
+    }
+    /// Lets the background work go on until something is true.
+    fn until(&mut self, what: &str, f: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !f(&self.app) {
+            assert!(Instant::now() < end, "never happened: {what}. Note: {:?}, sign-in: {:?}", self.app.note, self.app.gate.why);
+            let next = self.rt.clone().block_on(async { tokio::time::timeout(Duration::from_millis(20), self.news.recv()).await });
+            if let Ok(Some(Action::Output(m))) = next {
+                self.does(m);
+            }
+        }
+    }
+    fn home(&self) -> &Home {
+        self.app.home.as_ref().unwrap()
+    }
+    fn texts(&self) -> Vec<&str> {
+        texts(&self.app)
+    }
+}
+
+fn texts(a: &App) -> Vec<&str> {
+    let Some(h) = &a.home else { return vec![] };
+    h.now.and_then(|id| h.logs.get(&id)).map_or(vec![], |l| l.msgs.values().map(|m| m.content.as_str()).collect())
+}
+
+fn server(voice: Option<chat_server::voice::VoiceConfig>) -> (Rc<Runtime>, String) {
+    let rt = Rc::new(Runtime::new().unwrap());
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    rt.spawn(async move { chat_server::serve_in_memory(listener, INVITE, voice).await.unwrap() });
+    (rt, at)
+}
+
+#[test]
+fn two_people_talk() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    ann.until("Ann hears of Ben", |a| a.home.as_ref().unwrap().users.iter().any(|u| u.display_name == "ben" && u.online));
+    assert!(ann.app.gate.pass.is_empty(), "the password is forgotten after signing in");
+
+    // Typed into the box as someone would, and shown as typed
+    ann.uses(|ui| {
+        ui.click(iced_test::selector::id("draft")).unwrap();
+        ui.typewrite("é");
+    });
+    ann.says("  日本 👩‍🚀 <b>hi</b> ");
+    assert!(ann.home().drafts.is_empty());
+    ann.says("   ");
+    ben.until("Ben gets it", |a| texts(a) == ["日本 👩‍🚀 <b>hi</b>"]);
+    ann.until("Ann sees it once", |a| texts(a).len() == 1);
+    assert!(ben.sees("日本 👩‍🚀 <b>hi</b>") && ben.sees("ANN") && ben.sees("TODAY"));
+
+    // Direct messages: started from the list of people, unread until opened
+    ben.does(Message::People);
+    ben.click("ann");
+    ben.until("the conversation is open", |a| a.home.as_ref().is_some_and(|h| h.now.and_then(|id| h.channel(id)).is_some_and(|c| c.dm)));
+    ben.says("Free later?");
+    let dm = |a: &App| a.home.as_ref().unwrap().channels.iter().find(|c| c.dm).cloned();
+    ann.until("Ann has one unread", |a| dm(a).is_some_and(|c| c.unread == 1));
+    assert_eq!(ann.texts().len(), 1, "it is not shown in the open channel");
+    ann.click("BEN");
+    ann.until("Ann reads it", |a| texts(a) == ["Free later?"] && dm(a).unwrap().unread == 0);
+}
+
+#[test]
+fn reactions_edits_deletions_and_polls_arrive() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    ann.says("Cabin is booked");
+    ann.until("it is sent", |a| texts(a).len() == 1);
+    let id = *ann.home().logs[&ann.home().now.unwrap()].msgs.keys().next().unwrap();
+    let s = ann.home().s.clone();
+    rt.block_on(s.clone().react(id, "👍".into(), true)).unwrap();
+    fn first(a: &App) -> Option<&Msg> {
+        let h = a.home.as_ref()?;
+        h.logs[&h.now?].msgs.values().next()
+    }
+    ann.until("the reaction shows", |a| first(a).unwrap().reactions.len() == 1);
+    ann.click("👍");
+    ann.until("a click takes it back", |a| first(a).unwrap().reactions.is_empty());
+
+    let http = |method: reqwest::Method, path: String, body: serde_json::Value| {
+        let r = s.request(method, &path).json(&body);
+        assert!(rt.block_on(async { r.send().await }).unwrap().status().is_success(), "{path}");
+    };
+    http(reqwest::Method::PATCH, format!("messages/{id}"), serde_json::json!({ "content": "Cabin is booked for Friday" }));
+    ann.until("the edit shows", |a| first(a).unwrap().content.ends_with("Friday") && first(a).unwrap().edited_at.is_some());
+    http(reqwest::Method::DELETE, format!("messages/{id}"), serde_json::json!({}));
+    ann.until("it is gone", |a| first(a).is_none());
+    let now = ann.home().now.unwrap();
+    http(reqwest::Method::POST, format!("channels/{now}/messages"), serde_json::json!({ "content": "When?", "poll": { "options": ["Friday", "Saturday"] } }));
+    ann.until("the poll shows", |a| first(a).is_some_and(|m| m.poll.is_some()));
+    ann.click("Saturday");
+    ann.until("the vote counts", |a| first(a).unwrap().poll.as_ref().unwrap().options[1].user_ids.len() == 1);
+}
+
+#[test]
+fn older_messages_load_on_demand() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let mut cat = Person::joins(&rt, &at, "cat");
+    // Ten messages in ten seconds is the most one person may send, so it takes a crowd to fill a page
+    let mut crowd = vec![];
+    for name in ["dan", "eve", "fay"] {
+        crowd.push(Person::joins(&rt, &at, name));
+    }
+    let now = ann.home().now.unwrap();
+    for p in [&ann, &ben, &cat].into_iter().chain(&crowd) {
+        for n in 0..10 {
+            rt.block_on(p.home().s.clone().say(now, format!("{n}"))).unwrap();
+        }
+    }
+    for p in [&mut ann, &mut ben] {
+        p.until("all of them arrive live", |a| texts(a).len() == 60);
+    }
+    cat.does(Message::SignOut);
+    assert!(cat.app.home.is_none() && cat.sees("Username"));
+    cat.does(Message::Pass("correct horse".into()));
+    cat.does(Message::Enter);
+    cat.until("the newest page", |a| texts(a).len() == 50);
+    let more = |a: &App| a.home.as_ref().is_some_and(|h| h.logs[&h.now.unwrap()].more);
+    assert!(more(&cat.app));
+    // The button is above what is on screen, so it is not clicked but pressed for it
+    cat.does(Message::Older);
+    cat.until("the rest", |a| texts(a).len() == 60);
+    assert!(!more(&cat.app));
+}
+
+#[test]
+fn signing_in_says_what_is_wrong() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut eve = Person::at(&rt, &at);
+    let mut tries = |user: &str, pass: &str, at: &str| {
+        for m in [Message::Server(at.into()), Message::User(user.into()), Message::Pass(pass.into()), Message::Enter] {
+            eve.does(m);
+        }
+        eve.until("an answer", |a| !a.gate.busy);
+        assert!(eve.app.home.is_none());
+        eve.app.gate.why.clone().unwrap()
+    };
+    assert_eq!(tries("ann", "wrong", &at), "Wrong username or password.");
+    assert_eq!(tries("ann", "x", ""), "Type the server's address.");
+    // Nothing listens there: a port we had a moment ago
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    assert_eq!(tries("ann", "x", &free), "Can't reach the server.");
+
+    // A session that is ended elsewhere leads back to the sign-in screen
+    let s = ann.home().s.clone();
+    let r = s.request(reqwest::Method::POST, "auth/logout");
+    rt.block_on(async { r.send().await }).unwrap();
+    ann.until("Ann is signed out", |a| a.home.is_none());
+    assert!(ann.sees("You were signed out. Please sign in again."));
+}
+
+#[test]
+fn a_message_that_is_refused_comes_back() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let long = "x".repeat(4001);
+    ann.says(&long);
+    ann.until("the refusal", |a| a.note.is_some());
+    let now = ann.home().now.unwrap();
+    assert_eq!(ann.home().drafts[&now], long);
+}
+
+#[test]
+fn joining_a_call_without_a_call_server_says_so() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let room = ann.home().channels.iter().find(|c| c.kind == "voice").unwrap().id;
+    ann.does(Message::Join(room));
+    ann.until("the answer", |a| a.call.is_none());
+    assert_eq!(ann.app.note.as_deref(), Some("Calls are not set up on this server."));
+    assert!(ann.app.view == View::Chat);
+}
+
+#[test]
+fn a_second_window_does_not_take_someone_out_of_their_call() {
+    let (rt, at) = server(None);
+    let ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let room = ann.home().channels.iter().find(|c| c.kind == "voice").unwrap().id;
+    let id = ann.home().s.me;
+    ann.home().line.voice(Some(room), false, false);
+    ben.until("Ann is in a call", |a| a.home.as_ref().unwrap().voice.get(&id) == Some(&room));
+    let mut second = Person::at(&rt, &at);
+    for m in [Message::User("ann".into()), Message::Pass("correct horse".into()), Message::Enter] {
+        second.does(m);
+    }
+    second.until("the second window is ready", |a| a.home.as_ref().is_some_and(|h| h.now.is_some()));
+    assert_eq!(second.home().voice.get(&id), Some(&room));
+    second.says("hi");
+    ben.until("her message", |a| texts(a) == ["hi"]);
+    assert_eq!(ben.home().voice.get(&id), Some(&room));
+}
+
+/// An app in a call that goes nowhere, with news as the call server would send it.
+fn in_call(rt: &Rc<Runtime>, at: &str) -> Person {
+    let mut p = Person::joins(rt, at, "ann");
+    let room = p.home().channels.iter().find(|c| c.kind == "voice").unwrap().id;
+    p.does(Message::Join(room));
+    let who = |name: &str, me| voice::Person { id: name.into(), name: name.into(), me, talking: !me, muted: false };
+    for e in [Event::Joined, Event::People(vec![who("Ben", false), who("Ann", true)])] {
+        p.does(Message::Voice(p.app.calls, e));
+    }
+    p
+}
+
+#[test]
+fn call_controls_work_by_clicking() {
+    let (rt, at) = server(None);
+    let mut a = in_call(&rt, &at);
+    assert!(a.sees("BEN, TALKING"));
+    a.click("Mute");
+    assert!(a.app.muted);
+    a.does(Message::Sources(vec![("Whole screen".into(), Pick::Test)]));
+    a.click("Whole screen");
+    assert!(a.app.call.as_ref().unwrap().picking.is_none());
+    a.does(Message::Voice(a.app.calls, Event::Sharing(true)));
+    assert!(a.sees("Stop sharing"));
+    let old = a.app.calls;
+    a.click("Leave");
+    assert!(a.app.call.is_none() && !a.app.muted && a.app.view == View::Chat);
+    // Late news from it changes nothing
+    a.does(Message::Voice(old, Event::Ended(Some("old".into()))));
+    assert!(a.app.note.is_none());
+}
+
+#[test]
+fn pictures_are_unpacked_and_shrunk() {
+    let mut file = std::io::Cursor::new(vec![]);
+    ::image::RgbImage::new(2000, 500).write_to(&mut file, ::image::ImageFormat::Png).unwrap();
+    let p = decode(file.get_ref()).unwrap();
+    assert_eq!((p.w, p.h), (840., 210.));
+    assert!(decode(b"not a picture").is_none());
+}
+
+#[test]
+fn days_are_named() {
+    let day = |d| NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+    let names = [20, 19, 16, 12].map(|d| day_name(day(d), day(20)));
+    assert_eq!(names, ["Today", "Yesterday", "Monday", "March 12, 2026"]);
+}
+
+/// The whole way: accounts, passes from the server, and sound and a screen between two apps.
+/// Needs the call server: `livekit-server --config deploy/livekit.dev.yaml`
+#[test]
+#[ignore]
+fn a_real_call_through_the_server() {
+    let voice = chat_server::voice::VoiceConfig { api_key: "dev".into(), api_secret: "only-for-trying-things-out-on-one-computer".into(), public_url: None, livekit_port: 7880 };
+    let (rt, at) = server(Some(voice));
+    let mut ann = Person::joins(&rt, &at, "ann");
+    let mut ben = Person::joins(&rt, &at, "ben");
+    let room = ann.home().channels.iter().find(|c| c.kind == "voice").unwrap().id;
+    ann.does(Message::Join(room));
+    ann.until("Ann is in", |a| a.call.as_ref().is_some_and(|c| c.status.is_empty()));
+    let id = ann.home().s.me;
+    ben.until("Ben sees her in the list before joining", |a| a.home.as_ref().unwrap().voice.get(&id) == Some(&room));
+    ben.does(Message::Join(room));
+    ben.until("Ben hears Ann", |a| a.call.as_ref().is_some_and(|c| c.people.iter().any(|p| p.name == "ann" && p.talking)));
+    ann.does(Message::Pick(Some(Pick::Test)));
+    ben.until("Ben sees her screen", |a| a.feed.latest().is_some_and(|p| (p.w, p.h) == (1920, 1080)));
+    ann.until("Ann knows she is sharing", |a| a.call.as_ref().is_some_and(|c| c.sharing));
+
+    // Ann was here first, so she is the admin
+    let s = ann.home().s.clone();
+    let kick = s.request(reqwest::Method::POST, "voice/admin").json(&serde_json::json!({ "action": "kick", "userId": ben.home().s.me }));
+    assert!(rt.block_on(async { kick.send().await }).unwrap().status().is_success());
+    ben.until("Ben is taken out", |a| a.call.is_none());
+    ann.until("Ann is alone", |a| a.call.as_ref().is_some_and(|c| c.people.len() == 1));
+    ann.does(Message::SignOut);
+    ben.until("Ann's place is empty", |a| a.home.as_ref().unwrap().voice.is_empty());
+}

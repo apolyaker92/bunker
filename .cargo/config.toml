@@ -1,0 +1,3 @@
+# WebRTC's prebuilt library, used for calls, needs the static C runtime on Windows.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

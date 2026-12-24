@@ -1,0 +1,1190 @@
+//! The desktop client.
+//!
+//! `chat-app`                           opens the window
+//! `chat-app --server <address> --user <name>`   fills in the sign-in screen
+//! `chat-app --shot <view> <png>`       saves a picture of a view (signin, register, chat, dark, call, share)
+//! `chat-app --guest <seconds> [share]` joins the first voice channel without a window, sending a tone;
+//!                                      `share` adds moving test frames
+//!
+//! `--silent` sends a tone instead of the microphone and plays nothing. `--shot` and `--guest` always do that.
+//! With `CHAT_PASSWORD` in the environment, the sign-in is done by itself. That is for tests.
+
+mod art;
+mod glyphs;
+mod net;
+mod video;
+mod voice;
+
+use art::{Art, BLACK, BONE, CutButton, MONO, ORANGE, STONE, TEXT, VIOLET, WIDE};
+use chrono::{DateTime, Local, NaiveDate};
+use iced::widget::text::Shaping;
+use iced::widget::{Column, Row, Shader, Stack, button, canvas, column, container, image, operation, row, scrollable, space, stack, text, text_input};
+use iced::{Center, Color, Element, Fill, Font, Subscription, Task, Theme, keyboard, window};
+use net::{Answer, Channel, Fail, Group, Line, Live, Msg, Page, Pass, Session, User};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use video::{Feed, Screen};
+use voice::{Audio, Command, Event, Person, Pick};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    Chat,
+    Call,
+}
+
+struct App {
+    gate: Gate,
+    home: Option<Home>,
+    /// Counts sign-ins, so that late answers for someone who signed out are ignored.
+    visit: u32,
+    view: View,
+    dark: bool,
+    people: bool,
+    note: Option<String>,
+    call: Option<Call>,
+    /// Counts calls, so that late news from a call we left is ignored.
+    calls: u32,
+    muted: bool,
+    audio: Audio,
+    feed: Arc<Feed>,
+    /// `--shot`: the view and the file.
+    shot: Option<(String, String)>,
+}
+
+/// The sign-in screen.
+#[derive(Default)]
+struct Gate {
+    server: String,
+    user: String,
+    pass: String,
+    invite: String,
+    /// Making an account instead of using one.
+    new: bool,
+    busy: bool,
+    why: Option<String>,
+}
+
+/// Everything known while signed in.
+struct Home {
+    s: Session,
+    line: Line,
+    connected: bool,
+    users: Vec<User>,
+    channels: Vec<Channel>,
+    groups: Vec<Group>,
+    /// Which voice channel each person is in.
+    voice: HashMap<i64, i64>,
+    logs: HashMap<i64, Log>,
+    /// The open channel.
+    now: Option<i64>,
+    drafts: HashMap<i64, String>,
+    /// Pictures by their address on the server. `None` while one is on its way, or could not be had.
+    pictures: HashMap<String, Option<Picture>>,
+}
+
+/// What we have of one channel's messages.
+#[derive(Default)]
+struct Log {
+    msgs: BTreeMap<i64, Msg>,
+    /// There are older ones on the server.
+    more: bool,
+    /// Nothing was missed since it was loaded.
+    fresh: bool,
+    loading: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Picture {
+    handle: image::Handle,
+    w: f32,
+    h: f32,
+}
+
+struct Call {
+    channel: i64,
+    /// `None` until the server has given us a pass.
+    line: Option<voice::Call>,
+    status: &'static str,
+    people: Vec<Person>,
+    showing: Option<Person>,
+    sharing: bool,
+    /// What could be shared, while choosing.
+    picking: Option<Vec<(String, Pick)>>,
+}
+
+#[derive(Clone, Debug)]
+enum Message {
+    // Signing in
+    Server(String),
+    User(String),
+    Pass(String),
+    Invite(String),
+    NewHere,
+    Enter,
+    Entered(Answer<Session>),
+    SignOut,
+    /// An answer or news for one sign-in.
+    For(u32, Box<Message>),
+    Live(Live),
+    Users(Answer<Vec<User>>),
+    Channels(Answer<(Vec<Channel>, Vec<Group>)>),
+    History(i64, Option<i64>, Answer<Page>),
+    Sent(i64, String, Answer<Msg>),
+    Done(Answer<()>),
+    Picture(String, Option<Picture>),
+    // Chat
+    Open(i64),
+    Older,
+    Draft(String),
+    Send,
+    React(i64, String, bool),
+    Vote(i64, usize, bool),
+    Direct(i64),
+    Directed(Answer<Channel>),
+    // Calls
+    Join(i64),
+    Passed(u32, Answer<Pass>),
+    Voice(u32, Event),
+    Leave,
+    Mute,
+    Share,
+    Sources(Vec<(String, Pick)>),
+    Pick(Option<Pick>),
+    // The window
+    BackToChat,
+    Dark,
+    People,
+    CloseNote,
+    Tab(bool),
+    Frame,
+    Capture,
+    Captured(window::Screenshot),
+}
+
+const LOG: &str = "log";
+
+impl App {
+    fn new() -> (Self, Task<Message>) {
+        Self::start(std::env::args().skip(1).collect(), std::env::var("CHAT_PASSWORD").ok())
+    }
+
+    fn start(mut args: Vec<String>, pass: Option<String>) -> (Self, Task<Message>) {
+        // Takes `--flag value` out of the list
+        let mut take = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).filter(|i| i + 1 < args.len())?;
+            args.remove(i);
+            Some(args.remove(i))
+        };
+        let gate = Gate { server: take("--server").unwrap_or_default(), user: take("--user").unwrap_or_default(), pass: pass.unwrap_or_default(), ..Default::default() };
+        let silent = args.iter().any(|a| a == "--silent");
+        let shot = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["--shot", view, path] => Some((view.to_string(), path.to_string())),
+            _ => None,
+        };
+        let mut app = App {
+            gate,
+            home: None,
+            visit: 0,
+            view: View::Chat,
+            dark: false,
+            people: false,
+            note: None,
+            call: None,
+            calls: 0,
+            muted: false,
+            audio: if silent || shot.is_some() { Audio::Silent } else { Audio::Devices },
+            feed: Arc::default(),
+            shot,
+        };
+        let task = match app.shot.as_ref().map(|s| s.0.as_str()) {
+            Some(view @ ("signin" | "register")) => {
+                app.gate.new = view == "register";
+                app.gate.pass.clear();
+                capture(1500)
+            }
+            _ if !app.gate.pass.is_empty() => app.update(Message::Enter),
+            _ => Task::none(),
+        };
+        (app, task)
+    }
+
+    fn title(&self) -> String {
+        self.home.as_ref().map_or("Sign in".into(), |h| h.s.title.clone())
+    }
+
+    /// Asks the server for something and hands the answer to `update`, unless we have signed out by then.
+    fn ask<T: Send + 'static>(&self, what: impl Future<Output = T> + Send + 'static, answer: impl Fn(T) -> Message + Send + 'static) -> Task<Message> {
+        let visit = self.visit;
+        Task::perform(what, move |a| Message::For(visit, Box::new(answer(a))))
+    }
+
+    /// Hangs up and tells everyone.
+    fn leave(&mut self) {
+        // Dropping the call hangs up
+        if self.call.take().is_some() {
+            self.calls += 1;
+            self.muted = false;
+            self.report();
+        }
+        if self.view == View::Call {
+            self.view = View::Chat;
+        }
+    }
+
+    /// Tells the server which call we are in and how.
+    fn report(&self) {
+        if let Some(h) = &self.home {
+            let call = self.call.as_ref().filter(|c| c.status.is_empty());
+            h.line.voice(call.map(|c| c.channel), self.muted, call.is_some_and(|c| c.sharing));
+        }
+    }
+
+    fn sign_out(&mut self, why: Option<String>) {
+        self.leave();
+        self.visit += 1;
+        self.home = None;
+        self.note = None;
+        self.gate.why = why;
+    }
+
+    fn fail(&mut self, f: Fail) {
+        if f.signed_out { self.sign_out(Some(f.why)) } else { self.note = Some(f.why) }
+    }
+
+    fn update(&mut self, m: Message) -> Task<Message> {
+        match m {
+            Message::Server(s) => self.gate.server = s,
+            Message::User(s) => self.gate.user = s,
+            Message::Pass(s) => self.gate.pass = s,
+            Message::Invite(s) => self.gate.invite = s,
+            Message::NewHere => (self.gate.new, self.gate.why) = (!self.gate.new, None),
+            Message::Enter if self.gate.busy || self.home.is_some() => {}
+            Message::Enter => {
+                let g = &mut self.gate;
+                (g.busy, g.why) = (true, None);
+                let entering = net::enter(g.server.clone(), g.user.clone(), g.pass.clone(), g.new.then(|| g.invite.clone()));
+                return Task::perform(entering, Message::Entered);
+            }
+            Message::Entered(Err(f)) => (self.gate.busy, self.gate.why) = (false, Some(f.why)),
+            Message::Entered(Ok(s)) => {
+                self.gate = Gate { server: std::mem::take(&mut self.gate.server), user: std::mem::take(&mut self.gate.user), ..Default::default() };
+                self.visit += 1;
+                let visit = self.visit;
+                let (line, news) = s.live();
+                self.home = Some(Home {
+                    s,
+                    line,
+                    connected: false,
+                    users: vec![],
+                    channels: vec![],
+                    groups: vec![],
+                    voice: HashMap::new(),
+                    logs: HashMap::new(),
+                    now: None,
+                    drafts: HashMap::new(),
+                    pictures: HashMap::new(),
+                });
+                // The rest is asked for once the live connection is up, so nothing falls in between
+                return Task::run(news, move |n| Message::For(visit, Box::new(Message::Live(n))));
+            }
+            Message::SignOut => {
+                let old = self.home.as_ref().map(|h| h.s.clone());
+                self.sign_out(None);
+                if let Some(s) = old {
+                    return Task::future(s.sign_out()).discard();
+                }
+            }
+            Message::For(visit, m) => {
+                if visit == self.visit {
+                    return self.update(*m);
+                }
+            }
+            Message::Dark => self.dark = !self.dark,
+            Message::People => self.people = !self.people,
+            Message::CloseNote => self.note = None,
+            Message::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
+            Message::Frame => {}
+            Message::Capture => return window::latest().and_then(window::screenshot).map(Message::Captured),
+            Message::Captured(shot) => {
+                if let Some((_, path)) = &self.shot {
+                    save(path, &shot).expect("save the picture");
+                }
+                return iced::exit();
+            }
+            m @ (Message::Join(_) | Message::Passed(..) | Message::Voice(..) | Message::Leave | Message::Mute | Message::Share | Message::Sources(_) | Message::Pick(_)) => return self.in_call(m),
+            m => return self.at_home(m),
+        }
+        Task::none()
+    }
+
+    /// Messages, channels and people.
+    fn at_home(&mut self, m: Message) -> Task<Message> {
+        let Some(h) = &mut self.home else { return Task::none() };
+        match m {
+            Message::Live(n) => return self.news(n),
+            Message::Users(Ok(all)) => {
+                h.users = all;
+                return self.pictures();
+            }
+            Message::Channels(Ok((channels, groups))) => {
+                (h.channels, h.groups) = (channels, groups);
+                let gone = h.now.is_none_or(|id| h.channel(id).is_none());
+                if gone {
+                    h.now = h.channels.iter().find(|c| c.kind == "text").map(|c| c.id);
+                }
+                let lost = self.call.as_ref().is_some_and(|c| h.channel(c.channel).is_none());
+                if lost {
+                    self.leave();
+                }
+                return self.load();
+            }
+            Message::History(id, before, Ok(page)) => {
+                let log = h.logs.entry(id).or_default();
+                log.loading = false;
+                log.more = page.has_more;
+                if before.is_none() {
+                    // Keep only what arrived while the page was on its way
+                    let newest = page.messages.last().map_or(0, |m| m.id);
+                    log.msgs.retain(|&id, _| id > newest);
+                    log.fresh = true;
+                }
+                log.msgs.extend(page.messages.into_iter().map(|m| (m.id, m)));
+                return Task::batch([self.seen(), self.pictures(), self.pose()]);
+            }
+            Message::History(id, _, Err(f)) => {
+                h.logs.entry(id).or_default().loading = false;
+                self.fail(f);
+            }
+            Message::Sent(_, _, Ok(m)) => h.put(m),
+            Message::Sent(id, text, Err(f)) => {
+                // Give the text back, unless something new is already being written there
+                let draft = h.drafts.entry(id).or_default();
+                if draft.is_empty() {
+                    *draft = text;
+                }
+                self.fail(f);
+            }
+            Message::Picture(path, p) => {
+                h.pictures.insert(path, p);
+            }
+            Message::Open(id) => {
+                h.now = Some(id);
+                self.view = View::Chat;
+                return Task::batch([self.load(), self.seen(), self.pictures(), operation::snap_to(LOG, scrollable::RelativeOffset::START)]);
+            }
+            Message::BackToChat => {
+                self.view = View::Chat;
+                return self.seen();
+            }
+            Message::Older => {
+                let Some(id) = h.now else { return Task::none() };
+                let Some(log) = h.logs.get_mut(&id).filter(|l| !l.loading) else { return Task::none() };
+                log.loading = true;
+                let first = log.msgs.keys().next().copied();
+                let s = h.s.clone();
+                return self.ask(s.history(id, first), move |a| Message::History(id, first, a));
+            }
+            Message::Draft(text) => {
+                if let Some(id) = h.now {
+                    h.drafts.insert(id, text);
+                }
+            }
+            Message::Send => {
+                let Some(id) = h.now else { return Task::none() };
+                let text = h.drafts.get(&id).map_or("", |d| d.trim()).to_owned();
+                if text.is_empty() {
+                    return Task::none();
+                }
+                h.drafts.remove(&id);
+                let s = h.s.clone();
+                let snap = operation::snap_to(LOG, scrollable::RelativeOffset::START);
+                return Task::batch([snap, self.ask(s.say(id, text.clone()), move |a| Message::Sent(id, text.clone(), a))]);
+            }
+            Message::React(id, emoji, on) => {
+                let s = h.s.clone();
+                return self.ask(s.react(id, emoji, on), Message::Done);
+            }
+            Message::Vote(id, option, on) => {
+                let s = h.s.clone();
+                return self.ask(s.vote(id, option, on), Message::Done);
+            }
+            Message::Direct(user) => {
+                let s = h.s.clone();
+                return self.ask(s.direct(user), Message::Directed);
+            }
+            Message::Directed(Ok(c)) => {
+                let id = c.id;
+                if h.channel(id).is_none() {
+                    h.channels.push(c);
+                }
+                return self.update(Message::Open(id));
+            }
+            Message::Users(Err(f)) | Message::Channels(Err(f)) | Message::Directed(Err(f)) | Message::Done(Err(f)) => self.fail(f),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// Something happened on the server.
+    fn news(&mut self, n: Live) -> Task<Message> {
+        let Some(h) = &mut self.home else { return Task::none() };
+        match n {
+            Live::Ready { online, voice } => {
+                h.connected = true;
+                h.voice = voice.into_iter().filter_map(|v| Some((v.user_id, v.channel_id?))).collect();
+                for u in &mut h.users {
+                    u.online = online.contains(&u.id);
+                }
+                for log in h.logs.values_mut() {
+                    (log.fresh, log.loading) = (false, false);
+                }
+                let s = h.s.clone();
+                let all = Task::batch([self.ask(s.clone().users(), Message::Users), self.ask(s.channels(), Message::Channels)]);
+                // Not in a call says nothing: another window of ours may be in one
+                if self.call.is_some() {
+                    self.report();
+                }
+                return all;
+            }
+            Live::Offline => h.connected = false,
+            Live::SignedOut => self.sign_out(Some("You were signed out. Please sign in again.".into())),
+            Live::Message { message } => {
+                let (id, mine) = (message.channel_id, message.author.id == h.s.me);
+                h.put(message);
+                if !mine && let Some(c) = h.channels.iter_mut().find(|c| c.id == id) {
+                    c.unread += 1;
+                }
+                return Task::batch([self.seen(), self.pictures()]);
+            }
+            Live::MessageEdit { channel_id, id, content, edited_at } => {
+                if let Some(m) = h.msg(channel_id, id) {
+                    (m.content, m.edited_at) = (content, Some(edited_at));
+                }
+            }
+            Live::MessageDelete { channel_id, id } => {
+                if let Some(log) = h.logs.get_mut(&channel_id) {
+                    log.msgs.remove(&id);
+                }
+            }
+            Live::Reaction { channel_id, message_id, user_id, emoji, on } => {
+                if let Some(m) = h.msg(channel_id, message_id) {
+                    let i = m.reactions.iter().position(|r| r.emoji == emoji).unwrap_or_else(|| {
+                        m.reactions.push(net::Reaction { emoji, user_ids: vec![] });
+                        m.reactions.len() - 1
+                    });
+                    m.reactions[i].user_ids.retain(|u| *u != user_id);
+                    if on {
+                        m.reactions[i].user_ids.push(user_id);
+                    }
+                    m.reactions.retain(|r| !r.user_ids.is_empty());
+                }
+                return self.pictures();
+            }
+            Live::Poll { channel_id, id, poll } => {
+                if let Some(m) = h.msg(channel_id, id) {
+                    m.poll = Some(poll);
+                }
+            }
+            Live::Purge {} => {
+                h.logs.clear();
+                return self.load();
+            }
+            Live::Presence { user_id, online } => match h.users.iter_mut().find(|u| u.id == user_id) {
+                Some(u) => u.online = online,
+                // Someone new
+                None => {
+                    let s = h.s.clone();
+                    return self.ask(s.users(), Message::Users);
+                }
+            },
+            Live::Profile { user_id, avatar_at } => {
+                if let Some(u) = h.users.iter_mut().find(|u| u.id == user_id) {
+                    u.avatar_at = avatar_at;
+                }
+                return self.pictures();
+            }
+            Live::UserUpdate { user_id, display_name, disabled } => {
+                if let Some(u) = h.users.iter_mut().find(|u| u.id == user_id) {
+                    u.display_name = display_name.unwrap_or(std::mem::take(&mut u.display_name));
+                    u.disabled = disabled.unwrap_or(u.disabled);
+                }
+            }
+            Live::Voice(v) => match v.channel_id {
+                Some(c) => drop(h.voice.insert(v.user_id, c)),
+                None => drop(h.voice.remove(&v.user_id)),
+            },
+            Live::VoiceAdmin { action, user_id } if user_id == h.s.me && self.call.is_some() => {
+                if action == "kick" {
+                    self.leave();
+                    self.note = Some("An admin took you out of the call.".into());
+                } else if !self.muted {
+                    self.note = Some("An admin muted you.".into());
+                    return self.update(Message::Mute);
+                }
+            }
+            Live::ChannelDelete { id } => {
+                h.logs.remove(&id);
+                let s = h.s.clone();
+                return self.ask(s.channels(), Message::Channels);
+            }
+            Live::Channel {} | Live::ChannelUpdate {} | Live::ChannelsChanged {} => {
+                let s = h.s.clone();
+                return self.ask(s.channels(), Message::Channels);
+            }
+            Live::VoiceAdmin { .. } | Live::Error { .. } | Live::Other => {}
+        }
+        Task::none()
+    }
+
+    /// Fetches the open channel's newest messages if we don't have them.
+    fn load(&mut self) -> Task<Message> {
+        let Some(h) = &mut self.home else { return Task::none() };
+        let Some(id) = h.now else { return Task::none() };
+        let log = h.logs.entry(id).or_default();
+        if log.fresh || std::mem::replace(&mut log.loading, true) {
+            return Task::none();
+        }
+        let s = h.s.clone();
+        self.ask(s.history(id, None), move |a| Message::History(id, None, a))
+    }
+
+    /// Marks the open channel as read, if it is on screen.
+    fn seen(&mut self) -> Task<Message> {
+        let view = self.view;
+        let Some(h) = self.home.as_mut().filter(|_| view == View::Chat) else { return Task::none() };
+        let Some(id) = h.now else { return Task::none() };
+        let Some(last) = h.logs.get(&id).filter(|l| l.fresh).and_then(|l| l.msgs.keys().next_back().copied()) else { return Task::none() };
+        match h.channels.iter_mut().find(|c| c.id == id) {
+            Some(c) if c.unread > 0 => c.unread = 0,
+            _ => return Task::none(),
+        }
+        let s = h.s.clone();
+        self.ask(s.read(id, last), Message::Done)
+    }
+
+    /// Fetches the pictures that what is on screen needs, a few at a time.
+    fn pictures(&mut self) -> Task<Message> {
+        let Some(h) = &mut self.home else { return Task::none() };
+        let mut need: HashSet<String> = h.users.iter().filter_map(face_path).collect();
+        if let Some(log) = h.now.and_then(|id| h.logs.get(&id)) {
+            for m in log.msgs.values() {
+                need.extend(face_path(&m.author));
+                need.extend(shown_picture(m));
+                need.extend(m.reactions.iter().filter_map(|r| reaction_picture(&r.emoji)));
+            }
+        }
+        // Pictures take a lot of memory, so the ones from other channels go at some point
+        if h.pictures.len() > 300 {
+            h.pictures.retain(|path, _| need.contains(path));
+        }
+        need.retain(|path| !h.pictures.contains_key(path));
+        if need.is_empty() {
+            return Task::none();
+        }
+        h.pictures.extend(need.iter().map(|path| (path.clone(), None)));
+        let (s, visit) = (h.s.clone(), self.visit);
+        use iced::futures::StreamExt;
+        let all = iced::futures::stream::iter(need).map(move |path| {
+            let s = s.clone();
+            async move {
+                let bytes = s.picture(path.clone()).await;
+                let p = tokio::task::spawn_blocking(move || bytes.and_then(|b| decode(&b))).await;
+                (path, p.ok().flatten())
+            }
+        });
+        Task::run(all.buffer_unordered(4), move |(path, p)| Message::For(visit, Box::new(Message::Picture(path, p))))
+    }
+
+    /// `--shot`: gets the wanted view ready once there is something to see.
+    fn pose(&mut self) -> Task<Message> {
+        let Some((view, _)) = self.shot.clone() else { return Task::none() };
+        let room = self.home.as_ref().and_then(|h| h.channels.iter().find(|c| c.kind == "voice")).map(|c| c.id);
+        let task = match (view.as_str(), room) {
+            ("dark", _) => {
+                (self.dark, self.people) = (true, true);
+                Task::none()
+            }
+            ("call" | "share", Some(id)) if self.call.is_none() => self.update(Message::Join(id)),
+            _ => Task::none(),
+        };
+        Task::batch([task, capture(if self.call.is_some() { 5000 } else { 1500 })])
+    }
+
+    fn in_call(&mut self, m: Message) -> Task<Message> {
+        match m {
+            Message::Join(id) => {
+                let Some(h) = &self.home else { return Task::none() };
+                let s = h.s.clone();
+                if self.call.as_ref().is_some_and(|c| c.channel != id) {
+                    self.leave();
+                }
+                self.view = View::Call;
+                if self.call.is_none() {
+                    self.calls += 1;
+                    self.note = None;
+                    let n = self.calls;
+                    self.call = Some(Call { channel: id, line: None, status: "Connecting", people: vec![], showing: None, sharing: false, picking: None });
+                    return self.ask(s.pass(id), move |a| Message::Passed(n, a));
+                }
+            }
+            Message::Passed(n, a) if n == self.calls => match (a, &mut self.call) {
+                (Ok(pass), Some(call)) => {
+                    let (line, events) = voice::join(pass.url, pass.token, self.audio, self.feed.clone());
+                    if self.muted {
+                        line.send(Command::Mute(true));
+                    }
+                    call.line = Some(line);
+                    return Task::run(events, move |e| Message::Voice(n, e));
+                }
+                (Err(f), _) => {
+                    self.leave();
+                    self.fail(f);
+                }
+                _ => {}
+            },
+            Message::Voice(n, e) => {
+                let Some(call) = self.call.as_mut().filter(|_| n == self.calls) else { return Task::none() };
+                match e {
+                    Event::Joined => {
+                        call.status = "";
+                        self.report();
+                        if self.shot.as_ref().is_some_and(|s| s.0 == "share") {
+                            self.tell(Command::Share(Some(Pick::Test)));
+                        }
+                    }
+                    Event::Reconnecting => call.status = "Reconnecting",
+                    Event::People(p) => call.people = p,
+                    Event::Showing(p) => call.showing = p,
+                    Event::Sharing(on) => {
+                        call.sharing = on;
+                        self.report();
+                    }
+                    Event::Problem(why) => self.note = Some(why),
+                    Event::Ended(why) => {
+                        self.leave();
+                        self.note = why;
+                    }
+                }
+            }
+            Message::Leave => self.leave(),
+            Message::Mute => {
+                self.muted = !self.muted;
+                self.tell(Command::Mute(self.muted));
+                self.report();
+            }
+            Message::Share => {
+                let Some(call) = &mut self.call else { return Task::none() };
+                if call.sharing {
+                    self.tell(Command::Share(None));
+                } else if call.picking.take().is_none() {
+                    // Listing windows can take a moment, so it happens on another thread
+                    return Task::perform(tokio::task::spawn_blocking(voice::sources), |s| Message::Sources(s.unwrap_or_default()));
+                }
+            }
+            Message::Sources(s) => {
+                if let Some(call) = &mut self.call {
+                    call.picking = Some(s);
+                }
+            }
+            Message::Pick(p) => {
+                if let Some(call) = &mut self.call {
+                    call.picking = None;
+                }
+                if p.is_some() {
+                    self.tell(Command::Share(p));
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn tell(&self, c: Command) {
+        if let Some(line) = self.call.as_ref().and_then(|c| c.line.as_ref()) {
+            line.send(c);
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let keys = keyboard::listen().filter_map(|e| match e {
+            keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Tab), modifiers, .. } => Some(Message::Tab(modifiers.shift())),
+            _ => None,
+        });
+        // Redraw every frame only while video is on screen
+        let video = self.view == View::Call && self.call.as_ref().is_some_and(|c| c.showing.is_some());
+        Subscription::batch([keys, if video { window::frames().map(|_| Message::Frame) } else { Subscription::none() }])
+    }
+
+    // What it looks like
+
+    fn paper(&self) -> Color {
+        if self.dark { Color::from_rgb8(0x0d, 0x0c, 0x0b) } else { BONE }
+    }
+    fn ink(&self) -> Color {
+        if self.dark { BONE } else { BLACK }
+    }
+    fn faint(&self) -> Color {
+        if self.dark { STONE } else { Color::from_rgb8(0x55, 0x53, 0x4c) }
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let Some(h) = &self.home else { return self.sign_in() };
+        let title = plain(container(text(&h.s.title).font(MONO).size(14).color(ORANGE).shaping(Shaping::Advanced)).center_y(Fill)).height(Fill).padding([0, 20]);
+        let top = row![
+            title.on_press(Message::BackToChat),
+            space::horizontal(),
+            bar("People", if self.people { ORANGE } else { BONE }, Message::People),
+            bar(if self.dark { "Light" } else { "Dark" }, BONE, Message::Dark),
+            bar("Sign out", BONE, Message::SignOut),
+        ]
+        .height(48);
+        let main = match &self.call {
+            Some(c) if self.view == View::Call => self.call(h, c),
+            _ => self.chat(h),
+        };
+        let mut page = column![top];
+        if !h.connected {
+            let line = if h.users.is_empty() { "Connecting" } else { "No connection to the server. Trying again." };
+            page = page.push(fill(STONE, text(line).font(bold()).color(BLACK)).padding([10, 20]).height(iced::Shrink));
+        }
+        if let Some(n) = &self.note {
+            let line = row![text(n).font(bold()).color(BLACK), space::horizontal(), plain(mono("Close", 14., BLACK)).on_press(Message::CloseNote)];
+            page = page.push(fill(ORANGE, line.align_y(Center).padding([10, 20])).height(iced::Shrink));
+        }
+        fill(BLACK, page.push(row![self.side(h), main])).into()
+    }
+
+    fn side<'a>(&'a self, h: &'a Home) -> Element<'a, Message> {
+        let line = |c: &'a Channel| {
+            let here = Some(c.id) == h.now && self.view == View::Chat;
+            let color = if here { BLACK } else if c.unread > 0 { BONE } else { STONE };
+            let name = wide(h.name(c).to_uppercase(), 19., color).wrapping(text::Wrapping::None);
+            let mut line = row![container(name).width(Fill).clip(true)].spacing(8).align_y(Center);
+            if c.unread > 0 {
+                line = line.push(under(Art::Unread, container(mono(c.unread.to_string(), 14., BLACK)).padding([3, 9])));
+            }
+            let b = plain(line).width(Fill).padding(if here { [15, 20] } else { [10, 20] }).on_press(Message::Open(c.id));
+            if here { under(Art::Tab, b) } else { b.into() }
+        };
+        let head = |s: &'a str| container(text(s).font(MONO).size(14).color(STONE).shaping(Shaping::Advanced)).padding(iced::Padding { top: 22., right: 20., bottom: 8., left: 20. });
+        let mut list: Vec<Element<'a, Message>> = vec![];
+        let mut add = |title, pick: &dyn Fn(&Channel) -> bool| {
+            let mut found = h.channels.iter().filter(|c| c.kind == "text" && pick(c)).map(line).peekable();
+            if found.peek().is_some() {
+                list.push(head(title).into());
+                list.extend(found);
+            }
+        };
+        add("Channels", &|c| c.server_id.is_none() && !c.dm);
+        for g in &h.groups {
+            add(&g.name, &|c| c.server_id == Some(g.id));
+        }
+        add("Direct messages", &|c| c.dm);
+
+        let rooms = h.channels.iter().filter(|c| c.kind == "voice").map(|c| {
+            let ours = self.call.as_ref().is_some_and(|call| call.channel == c.id);
+            let there: Vec<_> = h.users.iter().filter(|u| h.voice.get(&u.id) == Some(&c.id)).collect();
+            let mut room = column![wide(c.name.to_uppercase(), 23., Color::WHITE)].spacing(12);
+            if !there.is_empty() {
+                room = room.push(Row::with_children(there.into_iter().take(5).map(|u| h.face(u, 34.))).spacing(6));
+            }
+            room.push(cut_button(if ours { "Return to call" } else { "Join call" }, 180., BONE, Message::Join(c.id))).into()
+        });
+        let rooms = container(Column::with_children(rooms).spacing(22)).width(Fill).padding([16, 20]);
+        let me = h.user(h.s.me);
+        let mut own = row![].spacing(12).align_y(Center).padding([12, 20]).height(58);
+        if let Some(u) = me {
+            own = own.push(h.face(u, 34.)).push(text(&u.display_name).font(bold()).color(BONE).shaping(Shaping::Advanced));
+        }
+        column![
+            scrollable(Column::with_children(list).width(Fill)).height(Fill),
+            fill(VIOLET, under(Art::Crosses(3, 0), scrollable(rooms))).height(iced::Shrink).max_height(300),
+            own,
+        ]
+        .width(272)
+        .into()
+    }
+
+    fn chat<'a>(&'a self, h: &'a Home) -> Element<'a, Message> {
+        let Some(c) = h.now.and_then(|id| h.channel(id)) else { return fill(self.paper(), space()).into() };
+        let rule = |w, h| container(space()).width(w).height(h).style(move |_| container::background(self.ink()));
+        let mut list = column![].spacing(20).width(Fill).padding(iced::Padding { top: 24., right: 28., bottom: 22., left: 28. });
+        static EMPTY: Log = Log { msgs: BTreeMap::new(), more: false, fresh: false, loading: false };
+        let log = h.logs.get(&c.id).unwrap_or(&EMPTY);
+        if log.more {
+            list = list.push(plain(mono(if log.loading { "Loading" } else { "Show earlier messages" }, 14., self.faint())).padding(0).on_press(Message::Older));
+        } else if log.fresh && log.msgs.is_empty() {
+            list = list.push(text("Nothing here yet. Say something.").size(17).color(self.faint()));
+        } else if !log.fresh && log.msgs.is_empty() {
+            list = list.push(mono("Loading", 14., self.faint()));
+        }
+        let today = Local::now().date_naive();
+        let mut day = None;
+        for m in log.msgs.values() {
+            let at = when(m.created_at);
+            if day.replace(at.date_naive()) != Some(at.date_naive()) {
+                let name = wide(day_name(at.date_naive(), today).to_uppercase(), 20., self.ink());
+                list = list.push(column![name, rule(Fill, iced::Length::Fixed(2.))].spacing(8));
+            }
+            list = list.push(self.message(h, m, at));
+        }
+        // Measured from the bottom: new messages show at once, and older ones on top don't move the rest
+        let log = scrollable(list).anchor_bottom().id(LOG).width(Fill).height(Fill);
+        let mut middle = row![log].height(Fill);
+        if self.people {
+            let group = |title: &'static str, online| {
+                let who = h.users.iter().filter(move |u| u.online == online && !u.disabled);
+                let who = who.map(|u| {
+                    let line = row![h.face(u, 34.), text(&u.display_name).font(bold()).color(if online { self.ink() } else { self.faint() }).shaping(Shaping::Advanced)];
+                    let b = plain(line.spacing(12).align_y(Center)).padding(0);
+                    if u.id == h.s.me { b.into() } else { b.on_press(Message::Direct(u.id)).into() }
+                });
+                let mut who = who.peekable();
+                let title = who.peek().is_some().then(|| wide(title, 18., self.ink()));
+                column![title].extend(who).spacing(12)
+            };
+            let both = column![group("ONLINE", true), group("OFFLINE", false)].spacing(24).padding(20).width(Fill);
+            middle = middle.push(rule(iced::Length::Fixed(2.), Fill)).push(scrollable(both).width(230).height(Fill));
+        }
+        let name = h.name(c);
+        let write = row![
+            text_input(&format!("Write to {name}"), h.drafts.get(&c.id).map_or("", String::as_str))
+                .on_input(Message::Draft)
+                .on_submit(Message::Send)
+                .id("draft")
+                .size(18)
+                .padding([10, 0])
+                .style(field),
+            cut_button("Send", 90., ORANGE, Message::Send),
+        ]
+        .spacing(16)
+        .align_y(Center)
+        .padding(iced::Padding { top: 14., right: 14., bottom: 14., left: 28. });
+        let poster = canvas(Art::Poster(name.to_owned())).width(Fill).height(148);
+        column![poster, fill(self.paper(), middle), write].into()
+    }
+
+    fn message<'a>(&'a self, h: &'a Home, m: &'a Msg, at: DateTime<Local>) -> Element<'a, Message> {
+        // The list of people has the newest name and picture
+        let who = h.user(m.author.id).unwrap_or(&m.author);
+        let time = format!("{}{}", at.format("%-I:%M %p"), if m.edited_at.is_some() { ", edited" } else { "" });
+        let mut body = column![row![wide(who.display_name.to_uppercase(), 16., self.ink()), mono(time, 14., self.faint())].spacing(12).align_y(Center)].spacing(6);
+        if let Some(q) = &m.reply_to {
+            let mark = container(space()).width(4).height(24).style(|_| container::background(VIOLET));
+            let quote = match (&q.author, q.content.as_str()) {
+                _ if q.deleted => "A deleted message".into(),
+                (Some(a), "") => format!("{a}: a file"),
+                (Some(a), text) => format!("{a}: {}", text.replace('\n', " ")),
+                (None, text) => text.to_owned(),
+            };
+            body = body.push(row![mark, text(quote).color(self.faint()).shaping(Shaping::Advanced)].spacing(10).align_y(Center));
+        }
+        if !m.content.is_empty() {
+            body = body.push(text(&m.content).size(17).color(self.ink()).shaping(Shaping::Advanced));
+        }
+        if let Some(path) = shown_picture(m) {
+            let most = if m.sticker.is_some() { (160., 160.) } else { (420., 320.) };
+            body = body.push(match h.pictures.get(&path) {
+                Some(Some(p)) => {
+                    let k = (most.0 / p.w).min(most.1 / p.h).min(1.);
+                    Element::from(image(p.handle.clone()).width(p.w * k).height(p.h * k))
+                }
+                _ => mono("Picture", 14., self.faint()).into(),
+            });
+        } else if let Some(f) = &m.attachment {
+            let name = f.name.as_deref().unwrap_or("File");
+            body = body.push(text(format!("{name}  {}", size(f.size.unwrap_or(0)))).font(bold()).color(self.ink()).shaping(Shaping::Advanced));
+        }
+        let mine = |users: &[i64]| users.contains(&h.s.me);
+        let chip = |label: Element<'a, Message>, users: &[i64], m| {
+            let on = mine(users);
+            let c = if on { Color::WHITE } else { self.ink() };
+            let line = row![label, mono(users.len().to_string(), 14., c)].spacing(10).align_y(Center);
+            under(Art::Chip { on, dark: self.dark }, plain(line).padding([4, 12]).on_press(m))
+        };
+        let word = |s: &'a str, users: &[i64]| text(s).size(15).color(if mine(users) { Color::WHITE } else { self.ink() }).shaping(Shaping::Advanced).into();
+        if let Some(p) = &m.poll {
+            let choices = p.options.iter().enumerate().map(|(i, c)| chip(word(&c.text, &c.user_ids), &c.user_ids, Message::Vote(m.id, i, !mine(&c.user_ids))));
+            body = body.push(Column::with_children(choices).spacing(6));
+        }
+        if !m.reactions.is_empty() {
+            let all = m.reactions.iter().map(|r| {
+                let label = match reaction_picture(&r.emoji).map(|path| h.pictures.get(&path)) {
+                    Some(Some(Some(p))) => image(p.handle.clone()).height(24).into(),
+                    Some(_) => word("Picture", &r.user_ids),
+                    None => word(&r.emoji, &r.user_ids),
+                };
+                chip(label, &r.user_ids, Message::React(m.id, r.emoji.clone(), !mine(&r.user_ids)))
+            });
+            body = body.push(Row::with_children(all).spacing(6).wrap());
+        }
+        row![h.face(who, 44.), body.max_width(760)].spacing(16).into()
+    }
+
+    fn call<'a>(&'a self, h: &'a Home, call: &'a Call) -> Element<'a, Message> {
+        let tile = |p: &Person| -> Element<'a, Message> {
+            let name = if p.me { "YOU".into() } else { p.name.to_uppercase() };
+            let label = if p.talking { format!("{name}, TALKING") } else if p.muted { format!("{name}, MUTED") } else { name };
+            labelled(canvas(Art::Tile { name: p.name.clone(), talking: p.talking }).width(Fill).height(Fill).into(), label, p.talking)
+        };
+        let grid = |across: usize| {
+            Column::with_children(call.people.chunks(across.max(1)).map(|r| Row::with_children(r.iter().map(tile)).spacing(12).into())).spacing(12)
+        };
+        let stage: Element<'_, Message> = if let Some(list) = &call.picking {
+            pick(list)
+        } else if let Some(who) = &call.showing {
+            let label = if who.me { "YOUR SCREEN".into() } else { format!("{}, SHARING", who.name.to_uppercase()) };
+            // Covered by the picture as soon as the first one arrives
+            let waiting = fill(BLACK, container(mono("Waiting for the picture", 14., STONE)).center(Fill));
+            let screen = labelled(stack![waiting, Shader::new(Screen(self.feed.clone())).width(Fill).height(Fill)].into(), label, false);
+            row![container(screen).width(iced::FillPortion(3)), grid(if call.people.len() > 5 { 2 } else { 1 }).width(iced::FillPortion(1))].spacing(12).into()
+        } else {
+            grid((call.people.len() as f32).sqrt().ceil() as usize).height(Fill).into()
+        };
+        let count = match (call.status, call.people.len()) {
+            ("", 0 | 1) => "Only you are here".into(),
+            ("", n) => format!("{n} people in the call"),
+            (s, _) => s.to_owned(),
+        };
+        let name = h.channel(call.channel).map_or("", |c| h.name(c)).to_uppercase();
+        let head = row![container(wide(name, 64., Color::WHITE).wrapping(text::Wrapping::None)).width(Fill).clip(true), mono(count, 14., Color::WHITE)].spacing(20).align_y(iced::Bottom);
+        let ctl = |s, on: bool, m| {
+            let (bg, fg) = if on { (BONE, BLACK) } else { (BLACK, BONE) };
+            solid(s, bg, fg, m)
+        };
+        let controls = row![
+            ctl("Mute", self.muted, Message::Mute),
+            ctl(if call.sharing { "Stop sharing" } else { "Share screen" }, call.sharing || call.picking.is_some(), Message::Share),
+            ctl("Back to chat", false, Message::BackToChat),
+            solid("Leave", ORANGE, BLACK, Message::Leave),
+        ]
+        .spacing(1)
+        .height(64);
+        let body = column![head, stage].spacing(18).padding([20, 28]);
+        column![fill(VIOLET, stack![canvas(Art::Crosses(0, 2)).width(Fill).height(Fill), body]), controls].into()
+    }
+
+    fn sign_in(&self) -> Element<'_, Message> {
+        let g = &self.gate;
+        let line = |label: &'static str, hint: &'static str, value: &str, m: fn(String) -> Message| {
+            let input = text_input(hint, value).on_input(m).on_submit(Message::Enter).secure(label == "Password").id(label).size(18).padding([8, 0]).style(field);
+            let rule = container(space()).width(Fill).height(2).style(|_| container::background(BONE));
+            column![text(label).font(bold()).color(BONE), input, rule]
+        };
+        let mut who = row![line("Server", "chat.example.com", &g.server, Message::Server), line("Username", "", &g.user, Message::User), line("Password", "", &g.pass, Message::Pass)];
+        if g.new {
+            who = who.push(line("Invite code", "", &g.invite, Message::Invite));
+        }
+        let button = if g.busy { "One moment" } else if g.new { "Create account" } else { "Sign in" };
+        who = who.push(cut_button(button, 170., ORANGE, Message::Enter)).spacing(20).align_y(iced::Bottom);
+        let other = if g.new { "I have an account" } else { "I have an invite code" };
+        let mut foot = row![plain(mono(other, 14., STONE)).padding(0).on_press(Message::NewHere)].spacing(28).align_y(Center).height(22);
+        if let Some(why) = &g.why {
+            foot = foot.push(text(why).font(bold()).color(ORANGE));
+        }
+        fill(BLACK, column![canvas(Art::SignIn("Hello there".into())).width(Fill).height(Fill), column![who, foot].spacing(18).padding([24, 40])]).into()
+    }
+}
+
+impl Home {
+    fn channel(&self, id: i64) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.id == id)
+    }
+    fn user(&self, id: i64) -> Option<&User> {
+        self.users.iter().find(|u| u.id == id)
+    }
+    /// A channel's name, or the other person's in direct messages.
+    fn name<'a>(&'a self, c: &'a Channel) -> &'a str {
+        c.peer_id.filter(|_| c.dm).and_then(|id| self.user(id)).map_or(&c.name, |u| &u.display_name)
+    }
+    fn msg(&mut self, channel: i64, id: i64) -> Option<&mut Msg> {
+        self.logs.get_mut(&channel)?.msgs.get_mut(&id)
+    }
+    /// Adds a message to a channel we have messages of. The others are fetched when they are opened.
+    fn put(&mut self, m: Msg) {
+        if let Some(log) = self.logs.get_mut(&m.channel_id) {
+            log.msgs.entry(m.id).or_insert(m);
+        }
+    }
+    /// Someone's own picture, or the drawn one.
+    fn face(&self, u: &User, size: f32) -> Element<'static, Message> {
+        match face_path(u).and_then(|path| self.pictures.get(&path)) {
+            Some(Some(p)) => image(p.handle.clone()).width(size).height(size).content_fit(iced::ContentFit::Cover).into(),
+            _ => canvas(Art::Face(u.display_name.clone())).width(size).height(size).into(),
+        }
+    }
+}
+
+// Pictures, by their address on the server
+
+fn face_path(u: &User) -> Option<String> {
+    // The time is only there to fetch a new picture when it changes
+    u.avatar_at.map(|at| format!("users/{}/avatar?{at}", u.id))
+}
+fn shown_picture(m: &Msg) -> Option<String> {
+    let sticker = m.sticker.as_ref().and_then(|s| s.media_id.as_ref());
+    let file = m.attachment.as_ref().filter(|f| f.mime.as_deref().is_some_and(|t| t.starts_with("image/")) && f.size.is_some_and(|s| s <= net::PICTURE_BYTES));
+    sticker.or(file.map(|f| &f.id)).map(|id| format!("media/{id}"))
+}
+fn reaction_picture(emoji: &str) -> Option<String> {
+    emoji.strip_prefix("gif:").or(emoji.strip_prefix("sticker:")).map(|id| format!("media/{id}"))
+}
+
+/// Unpacks a picture and shrinks it to what is ever shown. A moving one shows its first frame.
+fn decode(bytes: &[u8]) -> Option<Picture> {
+    use ::image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+    let mut r = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    // A small file can claim to be an enormous picture
+    let mut limits = Limits::default();
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(16_000), Some(16_000), Some(256 << 20));
+    r.limits(limits);
+    let mut decoder = r.into_decoder().ok()?;
+    let turn = decoder.orientation().ok()?;
+    let mut all = DynamicImage::from_decoder(decoder).ok()?;
+    all.apply_orientation(turn);
+    let most = (840, 640);
+    if all.width() > most.0 || all.height() > most.1 {
+        all = all.thumbnail(most.0, most.1);
+    }
+    let (w, h) = (all.width(), all.height());
+    Some(Picture { handle: image::Handle::from_rgba(w, h, all.into_rgba8().into_raw()), w: w as f32, h: h as f32 })
+}
+
+// Words
+
+fn when(ms: i64) -> DateTime<Local> {
+    DateTime::from_timestamp_millis(ms).unwrap_or_default().with_timezone(&Local)
+}
+fn day_name(day: NaiveDate, today: NaiveDate) -> String {
+    match (today - day).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..7 => day.format("%A").to_string(),
+        _ => day.format("%B %-d, %Y").to_string(),
+    }
+}
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} bytes"),
+        1024..1_048_576 => format!("{} KB", bytes / 1024),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+    }
+}
+
+// Small building blocks
+
+fn bold() -> Font {
+    Font { weight: iced::font::Weight::Bold, ..TEXT }
+}
+fn wide<'a>(s: impl text::IntoFragment<'a>, size: f32, c: Color) -> iced::widget::Text<'a> {
+    text(s).font(WIDE).size(size).color(c).shaping(Shaping::Advanced)
+}
+fn mono<'a>(s: impl text::IntoFragment<'a>, size: f32, c: Color) -> iced::widget::Text<'a> {
+    text(s).font(MONO).size(size).color(c)
+}
+fn fill<'a>(c: Color, e: impl Into<Element<'a, Message>>) -> container::Container<'a, Message> {
+    container(e).width(Fill).height(Fill).style(move |_| container::background(c))
+}
+/// Puts artwork behind something, at exactly its size.
+fn under<'a>(art: Art, e: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Stack::with_children([e.into()]).push_under(canvas(art).width(Fill).height(Fill)).into()
+}
+fn labelled<'a>(e: Element<'a, Message>, label: String, light: bool) -> Element<'a, Message> {
+    let tag = container(wide(label, 17., if light { BLACK } else { BONE })).padding(iced::Padding { top: 7., right: 22., bottom: 7., left: 14. });
+    stack![e, container(under(Art::Label { light }, tag)).width(Fill).height(Fill).align_y(iced::Bottom)].into()
+}
+fn plain<'a>(e: impl Into<Element<'a, Message>>) -> button::Button<'a, Message> {
+    button(e).style(|_, _| button::Style::default())
+}
+fn solid(s: &'static str, bg: Color, fg: Color, m: Message) -> Element<'static, Message> {
+    button(container(mono(s, 16., fg)).center(Fill)).width(Fill).height(Fill).on_press(m).style(move |_, _| button::Style { background: Some(bg.into()), ..Default::default() }).into()
+}
+fn bar(s: &'static str, c: Color, m: Message) -> Element<'static, Message> {
+    plain(container(mono(s, 14., c)).center_y(Fill)).height(Fill).padding([0, 20]).on_press(m).into()
+}
+fn cut_button(label: &'static str, width: f32, color: Color, press: Message) -> Element<'static, Message> {
+    canvas(CutButton { label, color, press }).width(width).height(44).into()
+}
+fn field(_: &Theme, _: text_input::Status) -> text_input::Style {
+    text_input::Style { background: Color::TRANSPARENT.into(), border: Default::default(), icon: BONE, placeholder: STONE, value: BONE, selection: VIOLET }
+}
+fn pick(list: &[(String, Pick)]) -> Element<'_, Message> {
+    let rows = list.iter().map(|(name, p)| {
+        let kind = if matches!(p, Pick::Window(_)) { "Window" } else { "Screen" };
+        let line = row![mono(kind, 14., STONE).width(80), text(name).font(bold()).color(BONE).shaping(Shaping::Advanced).wrapping(text::Wrapping::None)].align_y(Center);
+        button(line).width(Fill).padding([12, 20]).clip(true).on_press(Message::Pick(Some(p.clone()))).style(|_, s| button::Style {
+            background: (s == button::Status::Hovered).then_some(VIOLET.into()),
+            ..Default::default()
+        }).into()
+    });
+    let head = row![wide("SHARE WHAT?", 23., BONE), space::horizontal(), cut_button("Cancel", 110., BONE, Message::Pick(None))].align_y(Center).padding(20);
+    fill(BLACK, column![head, scrollable(Column::with_children(rows)).width(Fill).height(Fill)]).into()
+}
+
+fn capture(ms: u64) -> Task<Message> {
+    Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Message::Capture)
+}
+
+fn save(path: &str, s: &window::Screenshot) -> Result<(), Box<dyn std::error::Error>> {
+    let mut e = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), s.size.width, s.size.height);
+    e.set_color(png::ColorType::Rgba);
+    e.set_depth(png::BitDepth::Eight);
+    e.write_header()?.write_image_data(&s.rgba)?;
+    Ok(())
+}
+
+fn main() -> iced::Result {
+    // More than one part of the app speaks TLS, and they have to agree on how
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--guest") {
+        guest(&args, &args[i + 1..]);
+        return Ok(());
+    }
+    let end = iced::application(App::new, App::update, App::view)
+        .title(App::title)
+        .theme(|_: &App| Theme::Light)
+        .subscription(App::subscription)
+        .font(include_bytes!("../fonts/wide.ttf"))
+        .font(include_bytes!("../fonts/text.ttf"))
+        .font(include_bytes!("../fonts/text-bold.ttf"))
+        .font(include_bytes!("../fonts/mono.ttf"))
+        .default_font(TEXT)
+        .window_size((1280., 800.))
+        .run();
+    voice::finish();
+    end
+}
+
+/// Someone to have a call with, for trying things out alone.
+#[tokio::main]
+async fn guest(args: &[String], how: &[String]) {
+    let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned().unwrap_or_default();
+    let secs = how.first().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let s = net::enter(after("--server"), after("--user"), std::env::var("CHAT_PASSWORD").unwrap_or_default(), None).await.expect("sign in");
+    let (line, news) = s.live();
+    tokio::spawn(iced::futures::StreamExt::for_each(news, async |_| {}));
+    let room = s.clone().channels().await.expect("list the channels").0.into_iter().find(|c| c.kind == "voice").expect("a voice channel").id;
+    let pass = s.clone().pass(room).await.expect("get a pass");
+    let feed = Arc::<Feed>::default();
+    let (call, mut events) = voice::join(pass.url, pass.token, Audio::Silent, feed.clone());
+    line.voice(Some(room), false, false);
+    if how.iter().any(|a| a == "share") {
+        call.send(Command::Share(Some(Pick::Test)));
+    }
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until {
+        while let Ok(e) = events.try_recv() {
+            println!("{e:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("{} frames arrived", feed.arrived.load(std::sync::atomic::Ordering::Relaxed));
+    drop(call);
+    s.sign_out().await;
+    voice::finish();
+}
+
+#[cfg(test)]
+mod tests;

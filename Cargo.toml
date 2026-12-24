@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/server"]
+
+# Calls, video and drawing are too slow without optimising
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.chat-app]
+opt-level = 1
