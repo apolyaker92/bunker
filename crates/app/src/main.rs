@@ -2182,6 +2182,13 @@ fn save(path: &str, s: &window::Screenshot) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// For the window and the taskbar. The program's file has its own, in more sizes.
+fn icon() -> Option<window::Icon> {
+    let p = ::image::load_from_memory(include_bytes!("../icon/window.png")).ok()?.into_rgba8();
+    let (w, h) = p.dimensions();
+    window::icon::from_rgba(p.into_raw(), w, h).ok()
+}
+
 fn main() -> iced::Result {
     // More than one part of the app speaks TLS, and they have to agree on how
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -2199,7 +2206,7 @@ fn main() -> iced::Result {
         .font(include_bytes!("../fonts/text-bold.ttf"))
         .font(include_bytes!("../fonts/mono.ttf"))
         .default_font(TEXT)
-        .window_size((1280., 800.))
+        .window(window::Settings { size: (1280., 800.).into(), icon: icon(), ..Default::default() })
         .run();
     voice::finish();
     end

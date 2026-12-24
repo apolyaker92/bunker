@@ -1096,3 +1096,8 @@ fn people_stay_signed_in() {
     ann.does(Message::Enter);
     ann.until("she is in with her password", inside);
 }
+
+#[test]
+fn the_window_has_an_icon() {
+    assert!(icon().is_some());
+}

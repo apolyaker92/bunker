@@ -3,3 +3,4 @@
 *.ttf binary
 *.onnx binary
 *.wav binary
+*.ico binary
