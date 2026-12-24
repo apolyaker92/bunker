@@ -488,276 +488,6 @@ async fn any_file_of_any_size_can_be_attached_and_is_downloaded_not_opened() {
 }
 
 #[tokio::test]
-async fn very_large_files_need_an_admins_approval_first() {
-    let pool = db::open_memory().await.unwrap();
-    // For the test, "very large" is 1 MB.
-    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).having(|s| s.approval_bytes = 1024 * 1024));
-    let app = router(Arc::new(AppState {
-        chat: chat.clone(),
-    }));
-    let (admin, _) = register(&app, "alex").await;
-    let (member, member_id) = register(&app, "brother").await;
-    let (other, _) = register(&app, "carol").await;
-    let big = || vec![7u8; 2 * 1024 * 1024];
-    let small = || vec![7u8; 100 * 1024];
-
-    // Small files are fine; a big one without approval is refused part-way,
-    // and nothing is left behind.
-    assert_eq!(
-        raw(&app, "POST", "/api/media", Some(&member), small())
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        raw(&app, "POST", "/api/media", Some(&member), big())
-            .await
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    let leftovers = std::fs::read_dir(&chat.media_dir)
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".part")
-        })
-        .count();
-    assert_eq!(leftovers, 0);
-    // Admins never need approval.
-    assert_eq!(
-        raw(&app, "POST", "/api/media", Some(&admin), big()).await.0,
-        StatusCode::OK
-    );
-
-    // Asking: only for files over the size, and the health endpoint says what it is.
-    let ask = |token: String, size: i64| {
-        let app = app.clone();
-        async move {
-            call(
-                &app,
-                "POST",
-                "/api/uploads/requests",
-                Some(&token),
-                Some(serde_json::json!({ "name": "../holiday.mkv", "size": size })),
-            )
-            .await
-        }
-    };
-    assert_eq!(ask(member.clone(), 500).await.0, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        ask(admin.clone(), 5_000_000).await.0,
-        StatusCode::BAD_REQUEST,
-        "admins need no approval"
-    );
-    let (status, request) = ask(member.clone(), 2 * 1024 * 1024).await;
-    assert_eq!(status, StatusCode::OK);
-    let id = request["id"].as_i64().unwrap();
-    assert_eq!(request["status"], "pending");
-
-    // Only admins see the queue or decide; the sender can see their own request.
-    assert_eq!(
-        call(&app, "GET", "/api/uploads/requests", Some(&member), None)
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
-    let (_, queue) = call(&app, "GET", "/api/uploads/requests", Some(&admin), None).await;
-    assert_eq!(queue["requests"][0]["name"], "holiday.mkv");
-    assert_eq!(queue["requests"][0]["userId"], member_id);
-    assert_eq!(
-        call(
-            &app,
-            "GET",
-            &format!("/api/uploads/requests/{id}"),
-            Some(&member),
-            None
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        call(
-            &app,
-            "GET",
-            &format!("/api/uploads/requests/{id}"),
-            Some(&other),
-            None
-        )
-        .await
-        .0,
-        StatusCode::NOT_FOUND
-    );
-    let decide = |token: String, approve: bool| {
-        let app = app.clone();
-        async move {
-            call(
-                &app,
-                "POST",
-                &format!("/api/uploads/requests/{id}/decision"),
-                Some(&token),
-                Some(serde_json::json!({ "approve": approve })),
-            )
-            .await
-            .0
-        }
-    };
-    assert_eq!(
-        decide(member.clone(), true).await,
-        StatusCode::FORBIDDEN,
-        "a member cannot approve their own"
-    );
-
-    // Not approved yet: the id does not unlock the upload.
-    let with = |token: String, bytes: Vec<u8>| {
-        let app = app.clone();
-        async move {
-            raw(
-                &app,
-                "POST",
-                &format!("/api/media?approval={id}"),
-                Some(&token),
-                bytes,
-            )
-            .await
-            .0
-        }
-    };
-    assert_eq!(
-        with(member.clone(), big()).await,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-
-    // Approved: it works for the sender, once, and not for anyone else.
-    let mut events = chat.hub.subscribe();
-    assert_eq!(decide(admin.clone(), true).await, StatusCode::OK);
-    assert!(events.try_recv().unwrap().contains("upload_decision"));
-    assert_eq!(
-        decide(admin.clone(), false).await,
-        StatusCode::CONFLICT,
-        "decided only once"
-    );
-    assert_eq!(
-        with(other.clone(), big()).await,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        with(member.clone(), vec![7u8; 5 * 1024 * 1024]).await,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "not much bigger than approved"
-    );
-    assert_eq!(with(member.clone(), big()).await, StatusCode::OK);
-    assert_eq!(
-        with(member.clone(), big()).await,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "an approval is for one upload"
-    );
-
-    // A denied request unlocks nothing; an old approval expires.
-    let (_, second) = ask(member.clone(), 2 * 1024 * 1024).await;
-    let second_id = second["id"].as_i64().unwrap();
-    let (status, _) = call(
-        &app,
-        "POST",
-        &format!("/api/uploads/requests/{second_id}/decision"),
-        Some(&admin),
-        Some(serde_json::json!({ "approve": false })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let denied = raw(
-        &app,
-        "POST",
-        &format!("/api/media?approval={second_id}"),
-        Some(&member),
-        big(),
-    )
-    .await
-    .0;
-    assert_eq!(denied, StatusCode::PAYLOAD_TOO_LARGE);
-    let (_, third) = ask(member.clone(), 2 * 1024 * 1024).await;
-    let third_id = third["id"].as_i64().unwrap();
-    call(
-        &app,
-        "POST",
-        &format!("/api/uploads/requests/{third_id}/decision"),
-        Some(&admin),
-        Some(serde_json::json!({ "approve": true })),
-    )
-    .await;
-    sqlx::query("UPDATE upload_requests SET decided_at = decided_at - ? WHERE id = ?")
-        .bind(2 * 24 * 3600 * 1000i64)
-        .bind(third_id)
-        .execute(&chat.db)
-        .await
-        .unwrap();
-    let expired = raw(
-        &app,
-        "POST",
-        &format!("/api/media?approval={third_id}"),
-        Some(&member),
-        big(),
-    )
-    .await
-    .0;
-    assert_eq!(expired, StatusCode::PAYLOAD_TOO_LARGE);
-}
-
-#[tokio::test]
-async fn one_approval_cannot_be_spent_by_parallel_uploads() {
-    let pool = db::open_memory().await.unwrap();
-    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).having(|s| s.approval_bytes = 1024 * 1024));
-    let app = router(Arc::new(AppState {
-        chat,
-    }));
-    let (admin, _) = register(&app, "alex").await;
-    let (member, _) = register(&app, "brother").await;
-    let (_, request) = call(
-        &app,
-        "POST",
-        "/api/uploads/requests",
-        Some(&member),
-        Some(serde_json::json!({ "name": "holiday.mkv", "size": 2 * 1024 * 1024 })),
-    )
-    .await;
-    let id = request["id"].as_i64().unwrap();
-    call(
-        &app,
-        "POST",
-        &format!("/api/uploads/requests/{id}/decision"),
-        Some(&admin),
-        Some(serde_json::json!({ "approve": true })),
-    )
-    .await;
-    let upload = |app: Router| {
-        let member = member.clone();
-        async move {
-            raw(
-                &app,
-                "POST",
-                &format!("/api/media?approval={id}"),
-                Some(&member),
-                vec![7u8; 2 * 1024 * 1024],
-            )
-            .await
-            .0
-        }
-    };
-    // Both start before either finishes: exactly one may use the approval.
-    let (first, second) = tokio::join!(upload(app.clone()), upload(app.clone()));
-    let mut results = [first, second];
-    results.sort();
-    assert_eq!(
-        results,
-        [StatusCode::OK, StatusCode::PAYLOAD_TOO_LARGE],
-        "one approval, one big upload"
-    );
-}
-
-#[tokio::test]
 async fn audio_and_video_play_in_place_with_seeking_and_links_are_not_fetched_from_home() {
     let app = chat_app().await;
     let (alice, _) = register(&app, "alice").await;
@@ -1743,4 +1473,54 @@ async fn files_open_only_for_those_who_can_see_where_they_are() {
     assert_eq!(open(cabin.clone()).await, [false, true, true, false]);
     assert_eq!(ask("DELETE", format!("/api/servers/{server}/members/{cat_id}"), &bob, Value::Null).await.0, StatusCode::OK);
     assert_eq!(open(cabin).await, [false, true, false, false]);
+}
+
+#[tokio::test]
+async fn uploads_at_the_same_time_count_together() {
+    let pool = db::open_memory().await.unwrap();
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).having(|s| s.burst_bytes = 3 << 20));
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
+    register(&app, "alex").await;
+    let (ben, _) = register(&app, "ben").await;
+    let send = |mb: usize| raw(&app, "POST", "/api/media", Some(&ben), vec![7; mb << 20]);
+    // One that is too big by itself is refused, without stopping everyone else
+    assert_eq!(send(3).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    // What is given back does not count
+    {
+        let mut failed = burst::Counted::start(&chat, true).await.unwrap();
+        assert_eq!(failed.add(2 << 20), 2 << 20);
+    }
+    // One is still on its way while others come and go
+    let mut slow = burst::Counted::start(&chat, true).await.unwrap();
+    assert_eq!(slow.add(1 << 20), 1 << 20);
+    assert_eq!(send(1).await.0, StatusCode::OK);
+    assert_eq!(slow.add(1), (2 << 20) + 1);
+    assert_eq!(send(1).await.0, StatusCode::LOCKED);
+    assert_eq!(std::fs::read_dir(&chat.media_dir).unwrap().count(), 1, "only the one that arrived is kept");
+    let _ = std::fs::remove_dir_all(&chat.media_dir);
+}
+
+#[tokio::test]
+async fn what_people_delete_goes_for_good_after_a_day() {
+    let pool = db::open_memory().await.unwrap();
+    let chat = Arc::new(chat::Chat::new(pool.clone(), CODE.into()));
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
+    let (ann, _) = register(&app, "ann").await;
+    let (_, list) = call(&app, "GET", "/api/channels", Some(&ann), None).await;
+    let general = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].clone();
+    let path = format!("/api/channels/{general}/messages");
+    let mut sent = vec![];
+    for name in ["gone", "kept"] {
+        let (_, file) = raw(&app, "POST", &format!("/api/media?name={name}.zip"), Some(&ann), vec![5; 10]).await;
+        let (_, m) = call(&app, "POST", &path, Some(&ann), Some(serde_json::json!({ "content": name, "attachmentId": file["id"] }))).await;
+        sent.push((m["id"].as_i64().unwrap(), chat.media_dir.join(file["id"].as_str().unwrap())));
+    }
+    assert_eq!(call(&app, "DELETE", &format!("/api/messages/{}", sent[0].0), Some(&ann), None).await.0, StatusCode::OK);
+    let now = db::now_ms();
+    assert_eq!(retention::purge(&chat, now).await.unwrap(), retention::Purged::default(), "not at once");
+    let mut events = chat.hub.subscribe();
+    assert_eq!(retention::purge(&chat, now + 25 * 3_600_000).await.unwrap(), retention::Purged { messages: 1, files: 1 });
+    assert!(events.try_recv().is_err(), "the apps have nothing to forget");
+    assert_eq!((sent[0].1.exists(), sent[1].1.exists()), (false, true));
+    let _ = std::fs::remove_dir_all(&chat.media_dir);
 }

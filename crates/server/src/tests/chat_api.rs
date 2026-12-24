@@ -1143,3 +1143,38 @@ async fn messages_history_unread_and_delete() {
         StatusCode::CONFLICT
     );
 }
+
+#[tokio::test]
+async fn an_event_goes_to_nobody_when_its_audience_is_unknown() {
+    let state = chat_state().await;
+    let app = router(state.clone());
+    let (ann, _) = register(&app, "ann").await;
+    let (_, ben) = register(&app, "ben").await;
+    let dm = call(&app, "POST", "/api/dms", Some(&ann), Some(serde_json::json!({ "userId": ben }))).await.1["id"].as_i64().unwrap();
+    let mut events = state.chat.hub.subscribe();
+    let secret = serde_json::json!({ "type": "message", "text": "secret" });
+    access::publish(&state.chat, dm, secret.clone()).await;
+    assert!(events.try_recv().unwrap().contains("audience"));
+    access::publish(&state.chat, 99_999, secret.clone()).await;
+    state.chat.db.close().await;
+    access::publish(&state.chat, dm, secret).await;
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn reading_is_only_news_when_something_new_was_read() {
+    let state = chat_state().await;
+    let app = router(state.clone());
+    let (ann, _) = register(&app, "ann").await;
+    let (_, list) = call(&app, "GET", "/api/channels", Some(&ann), None).await;
+    let id = list["channels"].as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].clone();
+    for text in ["one", "two"] {
+        call(&app, "POST", &format!("/api/channels/{id}/messages"), Some(&ann), Some(serde_json::json!({ "content": text }))).await;
+    }
+    let mut events = state.chat.hub.subscribe();
+    for upto in [1_000_000, 1_000_001, 1] {
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{id}/read"), Some(&ann), Some(serde_json::json!({ "messageId": upto }))).await.0, StatusCode::OK);
+    }
+    assert!(events.try_recv().unwrap().contains("\"messageId\":2"));
+    assert!(events.try_recv().is_err());
+}

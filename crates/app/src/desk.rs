@@ -89,9 +89,8 @@ impl Tab {
     }
 }
 
-const NUMBERS: [(&str, &str, &str); 5] = [
+const NUMBERS: [(&str, &str, &str); 4] = [
     ("maxUploadMb", "Biggest file, in MB", "0 means no limit."),
-    ("approvalGb", "Files bigger than this many GB need an admin", "0 means they never do."),
     ("burstGb", "Pause uploads after this many GB", "Stops someone from filling the server's disk. 0 means never."),
     ("burstMinutes", "within this many minutes", ""),
     ("retentionDays", "Delete messages and files after this many days", "0 keeps everything. Pinned messages stay. What is deleted can't be brought back."),

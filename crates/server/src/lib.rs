@@ -3,7 +3,6 @@
 mod access;
 mod accounts;
 mod admin;
-mod approvals;
 mod burst;
 mod calls;
 mod chat;
@@ -50,9 +49,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "name": settings.name,
         "version": env!("CARGO_PKG_VERSION"),
         "voice": settings.voice.is_some(),
-        // Days chat is kept before it is deleted (0: forever), and the size that needs an admin's approval.
+        // Days chat is kept before it is deleted (0: forever).
         "retentionDays": settings.retention_days,
-        "approvalBytes": settings.approval_bytes,
     }))
 }
 
@@ -136,19 +134,10 @@ fn build_router(state: Arc<AppState>, config: RouterConfig) -> Router {
         .route("/api/messages/{id}/vote", put(polls::vote))
         .route("/api/messages/{id}/pin", post(pins::pin))
         .route("/api/gifs/config", get(gifs::config))
-        .route(
-            "/api/uploads/requests",
-            get(approvals::list_requests).post(approvals::request_upload),
-        )
-        .route("/api/uploads/requests/{id}", get(approvals::get_request))
         .route("/api/uploads/state", get(burst::get_state))
         .route("/api/uploads/history", get(burst::history))
         .route("/api/uploads/resume", post(burst::resume))
         .route("/api/uploads/pause", post(burst::pause))
-        .route(
-            "/api/uploads/requests/{id}/decision",
-            post(approvals::decide),
-        )
         .route("/api/gifs/shared", get(gifs::shared))
         .route(
             "/api/gifs/favorites",
@@ -239,6 +228,7 @@ pub async fn serve_in_memory(listener: tokio::net::TcpListener, invite: &str, vo
     let mut settings = settings::Settings::plain(invite.into());
     settings.voice = voice;
     let chat = Arc::new(chat::Chat::with(db::open_memory().await?, settings).with_media_dir(files));
+    tokio::spawn(voice::guard(chat.clone()));
     let router = build_router(Arc::new(AppState { chat }), RouterConfig::default());
     Ok(axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?)
 }
@@ -288,6 +278,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => println!("The dashboard is at http://localhost:{port}/admin"),
     }
     retention::spawn(chat.clone());
+    tokio::spawn(voice::guard(chat.clone()));
     let calls = calls::keep(chat.clone());
     let stop = asked_to_stop();
     tokio::pin!(calls, stop);
@@ -311,6 +302,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 eprintln!("could not answer on {new}: {e}. Staying on {addr}.");
+                let _ = settings::change(&chat, [("addr", addr.to_string())].into()).await;
                 tokio::net::TcpListener::bind(addr).await?
             }
         };

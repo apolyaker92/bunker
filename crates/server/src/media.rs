@@ -162,8 +162,14 @@ pub(crate) async fn store(
 pub struct UploadQuery {
     /// The file's own name, shown on the download card.
     name: Option<String>,
-    /// An admin's approval (see `approvals`) for a file over the approval size.
-    approval: Option<i64>,
+}
+
+/// An upload that is not done. Dropping it removes what there is of it, also when the sender hung up.
+struct Part(std::path::PathBuf);
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// A name that is safe to show and to put in a header.
@@ -209,84 +215,42 @@ pub async fn upload(
     tokio::fs::create_dir_all(&chat.media_dir)
         .await
         .map_err(storage)?;
-    let part = chat.media_dir.join(format!("{id}.part"));
-    let mut file = tokio::fs::File::create(&part).await.map_err(storage)?;
-
-    // Uploads can be switched off for everyone after a surge (see `burst`).
-    // Checked before an approval is claimed, so a paused upload does not
-    // spend it.
     crate::burst::ensure_open(chat).await?;
-    // How big this person's upload may be: over the approval size only with an
-    // admin's approval (admins need none). Claiming happens here, at the
-    // start; every failure path below gives the approval back.
-    let (allowed, approved) = crate::approvals::allowed_size(chat, &user, query.approval).await?;
-    // Admins' uploads and approved files are logged but do not count toward the surge.
-    let counted = user.role != "admin" && !approved;
-    let baseline = if counted && chat.settings().burst_bytes > 0 {
-        crate::burst::recent_counted(chat).await?
-    } else {
-        0
-    };
+    // Admins' uploads are logged but do not count toward the surge.
+    let mut counted = crate::burst::Counted::start(chat, user.role != "admin").await?;
+    let part = Part(chat.media_dir.join(format!("{id}.part")));
+    let mut file = tokio::fs::File::create(&part.0).await.map_err(storage)?;
     let mut head: Vec<u8> = Vec::with_capacity(16);
     let mut size: u64 = 0;
     let mut stream = body.into_data_stream();
-    let outcome: Result<(), ApiError> = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "The upload was interrupted."))?;
-            if head.len() < 16 {
-                let take = (16 - head.len()).min(chunk.len());
-                head.extend_from_slice(&chunk[..take]);
-            }
-            size += chunk.len() as u64;
-            if counted && chat.settings().burst_bytes > 0 && baseline + size >= chat.settings().burst_bytes {
-                crate::burst::trip(chat, &crate::burst::burst_reason(chat)).await;
-                return Err(crate::burst::paused_error());
-            }
-            if size > allowed {
-                return Err(ApiError(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Files this big need an admin's approval first.",
-                ));
-            }
-            if limit.is_some_and(|limit| size > limit) {
-                return Err(ApiError(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "That file is bigger than this server allows.",
-                ));
-            }
-            file.write_all(&chunk).await.map_err(storage)?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "The upload was interrupted."))?;
+        if head.len() < 16 {
+            let take = (16 - head.len()).min(chunk.len());
+            head.extend_from_slice(&chunk[..take]);
         }
-        file.flush().await.map_err(storage)?;
-        Ok(())
+        size += chunk.len() as u64;
+        let surge = chat.settings().burst_bytes;
+        if limit.is_some_and(|limit| size > limit) || (user.role != "admin" && surge > 0 && size >= surge) {
+            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "That file is bigger than this server allows."));
+        }
+        if surge > 0 && counted.add(chunk.len()) >= surge {
+            crate::burst::trip(chat, &crate::burst::burst_reason(chat)).await;
+            return Err(crate::burst::paused_error());
+        }
+        file.write_all(&chunk).await.map_err(storage)?;
     }
-    .await;
+    file.flush().await.map_err(storage)?;
     drop(file);
-    if let Err(error) = outcome {
-        if approved && let Some(id) = query.approval {
-            crate::approvals::release(chat, id, user.id).await;
-        }
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(error);
-    }
     if size == 0 {
-        if approved && let Some(id) = query.approval {
-            crate::approvals::release(chat, id, user.id).await;
-        }
-        let _ = tokio::fs::remove_file(&part).await;
         return Err(ApiError(StatusCode::BAD_REQUEST, "That file is empty."));
     }
     // Pictures are recognised by their first bytes; everything else is just a file.
     let mime = sniff(&head)
         .or_else(|| sniff_av(&head))
         .unwrap_or("application/octet-stream");
-    if let Err(error) = tokio::fs::rename(&part, chat.media_dir.join(&id)).await {
-        if approved && let Some(id) = query.approval {
-            crate::approvals::release(chat, id, user.id).await;
-        }
-        return Err(storage(error));
-    }
-    let stored = sqlx::query(
+    tokio::fs::rename(&part.0, chat.media_dir.join(&id)).await.map_err(storage)?;
+    sqlx::query(
         "INSERT INTO media (id, kind, mime, size, data, created_by, created_at, on_disk, name) \
          VALUES (?, 'attachment', ?, ?, x'', ?, ?, 1, ?)",
     )
@@ -304,15 +268,8 @@ pub async fn upload(
             let _ = tokio::fs::remove_file(path).await;
         });
         internal(error)
-    });
-    if let Err(error) = stored {
-        if approved && let Some(id) = query.approval {
-            crate::approvals::release(chat, id, user.id).await;
-        }
-        return Err(error);
-    }
-    // The approval was already claimed at the start (see above).
-    crate::burst::record_upload(chat, &user, &name, size, counted, approved, baseline).await;
+    })?;
+    crate::burst::record_upload(chat, &user, &name, size, counted).await;
     Ok(Json(
         json!({ "id": id, "mime": mime, "size": size, "name": name }),
     ))

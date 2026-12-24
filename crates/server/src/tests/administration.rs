@@ -321,14 +321,18 @@ async fn statuses_timeouts_and_the_admin_log() {
 #[tokio::test]
 async fn the_owner_keeps_admin_whatever_other_admins_do() {
     let pool = db::open_memory().await.unwrap();
-    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_owners(vec!["Carol".into()]));
-    let app = router(Arc::new(AppState {
-        chat: chat.clone(),
-    }));
+    let app = router(Arc::new(AppState { chat: Arc::new(chat::Chat::new(pool.clone(), CODE.into())) }));
     let (alice, alice_id) = register(&app, "alice").await; // the first account: an ordinary admin
     let (bob, bob_id) = register(&app, "bob").await;
-    // Signing up with an owner's name (any case) makes that account the owner.
     let (carol, carol_id) = register(&app, "carol").await;
+    // Started again with the setting: an account with that name (any case) is the owner's.
+    let chat = Arc::new(chat::Chat::new(pool, CODE.into()).with_owners(vec!["Carol".into(), "Zed".into()]));
+    moderation::apply_owners(&chat).await;
+    let app = router(Arc::new(AppState { chat: chat.clone() }));
+    // Nobody can take such a name, whether it is free or not
+    let new = json!({ "username": "zed", "password": "correct horse", "inviteCode": CODE });
+    assert_eq!(call(&app, "POST", "/api/auth/register", None, Some(new)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "PATCH", "/api/users/me", Some(&bob), Some(json!({ "username": "ZED" }))).await.0, StatusCode::FORBIDDEN);
     let (_, me) = call(&app, "GET", "/api/auth/me", Some(&carol), None).await;
     assert_eq!(me["user"]["owner"], true);
     assert_eq!(me["user"]["role"], "admin");
@@ -436,6 +440,9 @@ async fn a_new_server_is_set_up_once_with_the_code_from_its_window() {
     // Without a code from the window nobody can, not even with an empty one
     assert_eq!(setup("", "eve").await.0, StatusCode::FORBIDDEN);
     let code = setup::offer(&state.chat).await.unwrap();
+    // An invite code is not enough for the first account
+    let first = json!({ "username": "eve", "password": "correct horse", "inviteCode": CODE });
+    assert_eq!(call(&app, "POST", "/api/auth/register", None, Some(first.clone())).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "GET", "/api/setup", None, None).await.1["needed"], true);
     assert_eq!(setup("AAAA-AAAA-AAAA-AAAA", "eve").await.0, StatusCode::FORBIDDEN);
     // A name that is refused leaves the code usable
@@ -448,6 +455,7 @@ async fn a_new_server_is_set_up_once_with_the_code_from_its_window() {
     assert_eq!(call(&app, "GET", "/api/setup", None, None).await.1["needed"], false);
     assert_eq!(setup(&code, "eve").await.0, StatusCode::FORBIDDEN);
     assert!(setup::offer(&state.chat).await.is_none());
+    assert_ne!(call(&app, "POST", "/api/auth/register", None, Some(first)).await.0, StatusCode::FORBIDDEN);
 
     let (_, health) = call(&app, "GET", "/health", None, None).await;
     assert_eq!(health["name"], "Friends");
@@ -482,6 +490,11 @@ async fn admins_change_settings_and_invites_and_secrets_stay_inside() {
     assert_eq!(raw(&app, "POST", "/api/media", Some(&bob), vec![0; 1 << 21]).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(set(json!({"retentionDays": "soon"})).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(set(json!({"founder": 1})).await.0, StatusCode::BAD_REQUEST);
+    // A port that another program has is refused, and nothing is kept
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let before = state.chat.settings().addr;
+    assert_eq!(set(json!({"addr": other.local_addr().unwrap().to_string()})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!((state.chat.settings().addr, settings::load(&state.chat.db, |_| None).await.unwrap().addr), (before, before));
     // Nor are they in the log
     let (_, log) = call(&app, "GET", "/api/admin/audit", Some(&admin), None).await;
     assert!(log.to_string().contains("giphyKeys") && !log.to_string().contains("secret"), "{log}");

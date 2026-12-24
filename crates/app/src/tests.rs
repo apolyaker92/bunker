@@ -453,14 +453,14 @@ fn gif(w: u32, h: u32, times: &[u32]) -> Vec<u8> {
 
 #[test]
 fn gifs_move_and_stay_small_in_memory() {
-    let p = decode(&gif(20, 10, &[200, 0, 300])).unwrap();
+    let p = decode(&gif(20, 10, &[200, 0, 300]), ROOM).unwrap();
     assert_eq!(p.frames.iter().map(|f| f.1).collect::<Vec<_>>(), [200, 300, 600], "no time means a tenth of a second");
     let at = |ms| p.at(Duration::from_millis(ms)).id();
     assert!(at(0) == at(199) && at(0) != at(200) && at(600) == at(0) && at(599) == p.frames[2].0.id());
-    let long = decode(&gif(420, 320, &[50; 100])).unwrap();
+    let long = decode(&gif(420, 320, &[50; 100]), ROOM).unwrap();
     assert!(long.bytes() <= 20 << 20 && long.moves());
     assert_eq!(long.frames.last().unwrap().1, 5000, "it takes as long as before");
-    let one = decode(&gif(8, 8, &[100])).unwrap();
+    let one = decode(&gif(8, 8, &[100]), ROOM).unwrap();
     assert!(!one.moves());
 }
 
@@ -748,9 +748,9 @@ fn with_several_voice_channels_each_is_a_line_to_click() {
 fn pictures_are_unpacked_and_shrunk() {
     let mut file = std::io::Cursor::new(vec![]);
     ::image::RgbImage::new(2000, 500).write_to(&mut file, ::image::ImageFormat::Png).unwrap();
-    let p = decode(file.get_ref()).unwrap();
+    let p = decode(file.get_ref(), ROOM).unwrap();
     assert_eq!((p.w, p.h), (840., 210.));
-    assert!(decode(b"not a picture").is_none());
+    assert!(decode(b"not a picture", ROOM).is_none());
 }
 
 #[test]
@@ -788,6 +788,52 @@ fn a_real_call_through_the_server() {
     ann.until("Ann is alone", |a| a.call.as_ref().is_some_and(|c| c.people.len() == 1));
     ann.does(Message::SignOut);
     ben.until("Ann's place is empty", |a| a.home.as_ref().unwrap().voice.is_empty());
+}
+
+/// Someone whose app ignores being sent away. Needs the call server too.
+#[test]
+#[ignore]
+fn nobody_stays_in_a_call_they_may_not_be_in() {
+    use livekit::{Room, RoomEvent, RoomOptions};
+    let voice = bunker_server::voice::VoiceConfig { api_key: "dev".into(), api_secret: "only-for-trying-things-out-on-one-computer".into(), public_url: None, livekit_port: 7880 };
+    let (rt, at) = server(Some(voice));
+    let ann = Person::joins(&rt, &at, "ann");
+    let ben = Person::joins(&rt, &at, "ben");
+    let room = ann.home().channels.iter().find(|c| c.kind == "voice").unwrap().id;
+    let (admin, s) = (ann.home().s.clone(), ben.home().s.clone());
+    rt.block_on(async {
+        let pass = s.clone().pass(room).await.unwrap();
+        let join = || async { Room::connect(&pass.url, &pass.token, RoomOptions::default()).await.unwrap() };
+        let is_out = |mut events: UnboundedReceiver<RoomEvent>| async move {
+            let started = Instant::now();
+            let out = async { while !matches!(events.recv().await, None | Some(RoomEvent::Disconnected { .. })) {} };
+            tokio::time::timeout(Duration::from_secs(25), out).await.expect("still in the call");
+            started.elapsed()
+        };
+        let (_first, events) = join().await;
+        let away = admin.request(reqwest::Method::PUT, &format!("users/{}/timeout", s.me)).json(&serde_json::json!({ "minutes": 5 }));
+        assert!(away.send().await.unwrap().status().is_success());
+        let took = is_out(events).await;
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        // The pass still works, but not for long
+        let (_second, events) = join().await;
+        println!("out after {took:?}, and after {:?} when back with the old pass", is_out(events).await);
+    });
+}
+
+#[test]
+fn a_small_file_cannot_take_all_memory() {
+    // 16,000 x 16,000 with one tiny frame, in 35 bytes
+    let mut gif = b"GIF89a".to_vec();
+    gif.extend([0x80, 0x3e, 0x80, 0x3e, 0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b]);
+    assert!(decode(&gif, ROOM).is_none());
+    let png = |side: u32| {
+        let mut file = std::io::Cursor::new(vec![]);
+        ::image::GrayImage::new(side, side).write_to(&mut file, ::image::ImageFormat::Png).unwrap();
+        file.into_inner()
+    };
+    assert!(decode(&png(2100), FACE_ROOM).is_none() && decode(&png(2100), ROOM).is_some());
+    assert!(decode(&png(2000), FACE_ROOM).is_some());
 }
 
 #[test]
@@ -1207,6 +1253,11 @@ fn a_call_rings_for_the_other_person() {
     ann.does(Message::Ringing);
     assert!(ann.sees("No answer") && ann.sees("Ring again") && !ann.app.rings());
 
+    // For a while he hears nothing of her
+    drop(ben.app.rung(dm, ann.home().s.me, "ann".into()));
+    assert!(ben.app.ring.is_none());
+    ben.app.not_now.clear();
+
     // She tries again without leaving, and he answers
     ann.does(Message::Call(dm));
     ben.until("Ben hears it", |a| a.ring.is_some());
@@ -1269,4 +1320,37 @@ fn pictures_of_names_settings_and_ringing() {
     ann.app.ring = Some(Ring { channel: 1, from: 2, name: "Ben".into(), until: Instant::now() });
     ann.does(Message::BackToChat);
     look(&to, "ring", &ann.app, 800.);
+}
+
+#[test]
+fn nothing_is_read_while_nobody_looks() {
+    let (rt, at) = server(None);
+    let (mut ann, mut ben) = (Person::joins(&rt, &at, "ann"), Person::joins(&rt, &at, "ben"));
+    ann.does(Message::Focused(false));
+    ben.says("anyone there, @ann?");
+    let open = |a: &App| {
+        let h = a.home.as_ref().unwrap();
+        (h.channel(h.now.unwrap()).unwrap().unread, h.called.contains(&h.now.unwrap()))
+    };
+    ann.until("it arrives", |a| texts(a).contains(&"anyone there, @ann?"));
+    assert_eq!(open(&ann.app), (1, true));
+    ann.does(Message::Focused(true));
+    assert_eq!(open(&ann.app), (0, false));
+}
+
+#[test]
+fn an_edit_is_sent_even_if_its_message_is_no_longer_loaded() {
+    let (rt, at) = server(None);
+    let mut ann = Person::joins(&rt, &at, "ann");
+    ann.says("teh");
+    ann.until("it is sent", |a| texts(a).contains(&"teh"));
+    let id = ann.number("teh");
+    ann.does(Message::Edit(id));
+    ann.writes("the");
+    let now = ann.home().now.unwrap();
+    ann.app.home.as_mut().unwrap().logs.get_mut(&now).unwrap().msgs.clear();
+    ann.does(Message::Send);
+    ann.until("it is saved", |a| a.home.as_ref().unwrap().editing.is_none());
+    let page = rt.block_on(ann.home().s.clone().history(now, None)).unwrap();
+    assert!(page.messages.iter().any(|m| m.content == "the"));
 }

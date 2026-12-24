@@ -74,9 +74,13 @@ pub async fn ensure_read(
     user: &AuthUser,
     channel_id: i64,
 ) -> Result<ChannelInfo, ApiError> {
+    can_read(chat, user.id, user.role == "admin", channel_id).await
+}
+
+async fn can_read(chat: &Chat, user_id: i64, admin: bool, channel_id: i64) -> Result<ChannelInfo, ApiError> {
     let channel = info(chat, channel_id).await?;
     if let Some(id) = channel.server_id {
-        return if crate::servers::members(chat, id).await?.contains(&user.id) {
+        return if crate::servers::members(chat, id).await?.contains(&user_id) {
             Ok(channel)
         } else {
             Err(no_channel())
@@ -85,7 +89,7 @@ pub async fn ensure_read(
     if !channel.private && !channel.dm {
         return Ok(channel);
     }
-    if is_member(chat, channel_id, user.id).await? || (!channel.dm && user.role == "admin") {
+    if is_member(chat, channel_id, user_id).await? || (!channel.dm && admin) {
         Ok(channel)
     } else {
         Err(no_channel())
@@ -133,38 +137,56 @@ pub async fn ensure_text(
 }
 
 /// Who should hear about this channel: `None` for an open channel.
-pub async fn audience(chat: &Chat, channel_id: i64) -> Option<Vec<i64>> {
-    let channel = info(chat, channel_id).await.ok()?;
+pub async fn audience(chat: &Chat, channel_id: i64) -> Result<Option<Vec<i64>>, ApiError> {
+    let channel = info(chat, channel_id).await?;
     if let Some(id) = channel.server_id {
-        return Some(crate::servers::members(chat, id).await.unwrap_or_default());
+        return crate::servers::members(chat, id).await.map(Some);
     }
     if !channel.private && !channel.dm {
-        return None;
+        return Ok(None);
     }
     let mut people: Vec<i64> =
         sqlx::query_scalar("SELECT user_id FROM channel_members WHERE channel_id = ?")
             .bind(channel_id)
             .fetch_all(&chat.db)
             .await
-            .unwrap_or_default();
+            .map_err(internal)?;
     if !channel.dm {
         let admins: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE role = 'admin'")
             .fetch_all(&chat.db)
             .await
-            .unwrap_or_default();
+            .map_err(internal)?;
         people.extend(admins);
     }
     people.sort_unstable();
     people.dedup();
-    Some(people)
+    Ok(Some(people))
 }
 
 /// Publishes an event about a channel, to its audience only when it is restricted.
+/// If that can't be found out, nobody hears it: an event without an audience goes to everyone.
 pub async fn publish(chat: &Chat, channel_id: i64, mut event: Value) {
-    if let Some(people) = audience(chat, channel_id).await {
-        event["audience"] = json!(people);
+    match audience(chat, channel_id).await {
+        Ok(Some(people)) => event["audience"] = json!(people),
+        Ok(None) => {}
+        Err(_) => return,
     }
     chat.hub.publish(event);
+}
+
+/// Whether someone who is in a call there still may be. When in doubt, yes.
+pub async fn may_stay(chat: &Chat, user_id: i64, channel_id: i64) -> bool {
+    let found = sqlx::query("SELECT role, disabled_at, timeout_until FROM users WHERE id = ?").bind(user_id).fetch_optional(&chat.db).await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    if row.get::<Option<i64>, _>("disabled_at").is_some() || row.get::<Option<i64>, _>("timeout_until").is_some_and(|until| until > now_ms()) {
+        return false;
+    }
+    let seen = can_read(chat, user_id, row.get::<&str, _>("role") == "admin", channel_id).await;
+    !matches!(seen, Err(ApiError(StatusCode::NOT_FOUND, _)))
 }
 
 // ---------------------------------------------------------------------- DMs

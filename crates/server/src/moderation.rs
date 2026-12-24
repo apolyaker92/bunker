@@ -50,8 +50,8 @@ pub async fn audit(chat: &Chat, actor: i64, action: &str, target: Option<i64>, d
 }
 
 /// Makes the accounts named in `CHAT_OWNERS` owners (permanent admins,
-/// never disabled or timed out) and nobody else. Run at start and whenever an
-/// account is created, so an owner's name can be signed up after the setting.
+/// never disabled or timed out) and nobody else. Run at start: nobody can take
+/// one of these names later.
 pub async fn apply_owners(chat: &Chat) {
     let _ = sqlx::query("UPDATE users SET owner = founder WHERE owner != founder")
         .execute(&chat.db)
@@ -291,6 +291,7 @@ pub async fn set_timeout(
             // Like the timeout itself, not announced to everyone.
             "audience": [target],
         }));
+        chat.calls.check.notify_one();
     }
     audit(
         chat,

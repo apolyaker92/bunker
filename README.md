@@ -61,10 +61,9 @@ then shows that setting as fixed.
 | `CHAT_NAME` | What your community is called | Bunker |
 | `CHAT_INVITE_CODE` | The code for everyone, 12 characters or more | A random one |
 | `CHAT_ADDR` | Address and port to answer on | `127.0.0.1:3001` |
-| `CHAT_OWNERS` | Usernames that are owners too | Whoever set the server up |
+| `CHAT_OWNERS` | Usernames that are owners too. Make those accounts first: nobody can take these names afterwards | Whoever set the server up |
 | `CHAT_RETENTION_DAYS` | Delete messages and files after this many days | Kept for good |
 | `CHAT_MAX_UPLOAD_MB` | Biggest file | No limit |
-| `CHAT_APPROVAL_GB` | Files above this need an admin's approval | 10 |
 | `CHAT_UPLOAD_BURST_GB`, `CHAT_UPLOAD_BURST_MINUTES` | Stop all uploads when this much arrives in this time | 10 in 60 |
 | `CHAT_TRUST_PROXY` | `1` when a reverse proxy on another computer sets `X-Forwarded-For` | Only one on this computer is believed |
 | `CHAT_NO_BROWSER` | Any value: don't open the setup page | It opens when started in a terminal |
@@ -80,7 +79,7 @@ then shows that setting as fixed.
 | Channels, private servers, direct messages, unread counts | Yes | Yes |
 | Writing, history, live updates | Yes | Yes |
 | Replies, edits, deleting, reactions, polls, stickers | Yes | Yes; making polls and sending stickers, not yet |
-| Pictures and files | Yes | Yes; asking an admin to approve a very big file, not yet |
+| Pictures and files | Yes | Yes |
 | Calls and screen sharing | Yes | Yes, up to 1080p at 30 frames a second |
 | Noise filter for the microphone ([DPDFNet](crates/app/dpdfnet/README.md)) | Not needed | Yes, with a switch in calls |
 | Staying signed in, for 30 days at a time (the key is in the system's password store) | Yes | Yes |

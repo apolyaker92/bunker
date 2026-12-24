@@ -4,7 +4,8 @@
 use crate::sound::Sound;
 use crate::video::Feed;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use iced::futures::{StreamExt, select};
+use iced::futures::future::{BoxFuture, Fuse, FusedFuture};
+use iced::futures::{FutureExt, StreamExt, select};
 use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec, VideoEncoding};
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
@@ -76,11 +77,19 @@ pub enum Audio {
 }
 
 /// A running call. Dropping it leaves.
-pub struct Call(UnboundedSender<Command>);
+pub struct Call {
+    line: UnboundedSender<Command>,
+    /// Looked at wherever sound is sent, so that being muted never waits for anything.
+    muted: Arc<AtomicBool>,
+    _here: tokio::sync::oneshot::Sender<()>,
+}
 
 impl Call {
     pub fn send(&self, c: Command) {
-        let _ = self.0.unbounded_send(c);
+        if let Command::Mute(on) = c {
+            self.muted.store(on, Relaxed);
+        }
+        let _ = self.line.unbounded_send(c);
     }
 }
 
@@ -93,14 +102,17 @@ static RUNNING: AtomicUsize = AtomicUsize::new(0);
 pub fn join(url: String, token: String, audio: Audio, feed: Arc<Feed>) -> (Call, UnboundedReceiver<Event>) {
     let (commands, inbox) = unbounded();
     let (out, events) = unbounded();
+    let (_here, left) = tokio::sync::oneshot::channel();
+    let muted = Arc::<AtomicBool>::default();
+    let silent = muted.clone();
     RUNNING.fetch_add(1, Relaxed);
     RUNTIME.spawn(async move {
-        let end = run(url, token, audio, &feed, inbox, &out).await;
+        let end = run(url, token, audio, &feed, inbox, &out, silent, left).await;
         feed.clear();
         let _ = out.unbounded_send(Event::Ended(end.err()));
         RUNNING.fetch_sub(1, Relaxed);
     });
-    (Call(commands), events)
+    (Call { line: commands, muted, _here }, events)
 }
 
 /// Gives calls that are closing a moment to say goodbye, so others don't see a frozen person.
@@ -118,7 +130,18 @@ struct Shared {
     track: RtcVideoTrack,
 }
 
-async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: UnboundedReceiver<Command>, out: &UnboundedSender<Event>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    url: String,
+    token: String,
+    audio: Audio,
+    feed: &Arc<Feed>,
+    inbox: UnboundedReceiver<Command>,
+    out: &UnboundedSender<Event>,
+    muted: Arc<AtomicBool>,
+    left: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), String> {
+    let mut left = left.fuse();
     let tell = |e| {
         let _ = out.unbounded_send(e);
     };
@@ -128,6 +151,11 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
     let (room, events) = Room::connect(&url, &token, options)
         .await
         .map_err(|_| "Can't reach the call server.".to_string())?;
+    // Gone before it was there: the microphone stays closed
+    if (&mut left).now_or_never().is_some() {
+        let _ = room.close().await;
+        return Ok(());
+    }
     let me = room.local_participant();
     tell(Event::Joined);
 
@@ -139,19 +167,27 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
             // It is clean before it gets here
             let s = NativeAudioSource::new(AudioSourceOptions::default(), crate::sound::RATE, 1, 0);
             let out = out.clone();
-            sound = Some(Sound::open(s.clone(), move |why| drop(out.unbounded_send(Event::Problem(why.into())))));
+            sound = Some(Sound::open(s.clone(), muted, move |why| drop(out.unbounded_send(Event::Problem(why.into())))));
             RtcAudioSource::Native(s)
         }
         Audio::Silent => {
             let s = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
-            _tone = Some(Stop::new(tokio::spawn(tone(s.clone()))));
+            _tone = Some(Stop::new(tokio::spawn(tone(s.clone(), muted))));
             RtcAudioSource::Native(s)
         }
     };
     let mut mic = None;
     let track = LocalAudioTrack::create_audio_track("microphone", source);
     let o = TrackPublishOptions { source: TrackSource::Microphone, audio_encoding: Some(AudioEncoding { max_bitrate: 96_000 }), ..Default::default() };
-    match me.publish_track(LocalTrack::Audio(track.clone()), o).await {
+    let sent = select! {
+        sent = me.publish_track(LocalTrack::Audio(track.clone()), o).boxed().fuse() => sent,
+        _ = left => {
+            drop((sound, _tone));
+            let _ = room.close().await;
+            return Ok(());
+        }
+    };
+    match sent {
         Ok(_) => mic = Some(track),
         Err(_) => tell(Event::Problem("Your microphone could not be sent. You can still listen.".into())),
     }
@@ -162,11 +198,21 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
     let mut hearing: HashMap<TrackSid, Stop> = HashMap::new();
     let mut watching: Option<(TrackSid, Stop)> = None;
     let mut sending: Option<(TrackSid, Capture)> = None;
+    // Starting one can take long, and everything else has to go on meanwhile
+    let mut starting: Fuse<BoxFuture<'static, Result<(TrackSid, Capture, RtcVideoTrack), String>>> = Fuse::terminated();
+    let mut wanted: Option<Option<Pick>> = None;
     let mut last = Vec::new();
     // The share ending by itself: a closed window, for example
     let (gone, mut capture_gone) = unbounded::<()>();
 
     let end = loop {
+        if starting.is_terminated() && let Some(pick) = wanted.take() {
+            stop_share(&me, &mut sending, &mut shares).await;
+            match pick {
+                Some(pick) => starting = start_share(me.clone(), pick, gone.clone()).boxed().fuse(),
+                None => tell(Event::Sharing(false)),
+            }
+        }
         let people = people(&room);
         if people != last {
             tell(Event::People(people.clone()));
@@ -212,25 +258,22 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
             c = inbox.next() => match c {
                 None => break Ok(()),
                 Some(Command::Mute(on)) => {
-                    if let Some(s) = &sound { s.mute(on) }
                     if let Some(m) = &mic { if on { m.mute() } else { m.unmute() } }
                 }
                 Some(Command::Loud(who, loud)) => if let Some(s) = &sound { s.others.set_loud(who, loud) },
                 Some(Command::Filter(on)) => if let Some(s) = &sound { s.filter(on) },
-                Some(Command::Share(pick)) => {
-                    stop_share(&me, &mut sending, &mut shares).await;
-                    if let Some(pick) = pick {
-                        match start_share(&me, pick, gone.clone()).await {
-                            Ok((sid, capture, track)) => {
-                                shares.push(Shared { sid: sid.clone(), who: person(&Participant::Local(me.clone()), true), track });
-                                sending = Some((sid, capture));
-                            }
-                            Err(why) => tell(Event::Problem(why)),
-                        }
-                    }
-                    tell(Event::Sharing(sending.is_some()));
-                }
+                Some(Command::Share(pick)) => wanted = Some(pick),
             },
+            started = starting => {
+                match started {
+                    Ok((sid, capture, track)) => {
+                        shares.push(Shared { sid: sid.clone(), who: person(&Participant::Local(me.clone()), true), track });
+                        sending = Some((sid, capture));
+                    }
+                    Err(why) => tell(Event::Problem(why)),
+                }
+                tell(Event::Sharing(sending.is_some()));
+            }
             _ = capture_gone.next() => {
                 // Ignore a late notice from a share that has already been replaced
                 if sending.as_ref().is_some_and(|s| s.1.ended()) {
@@ -241,7 +284,7 @@ async fn run(url: String, token: String, audio: Audio, feed: &Arc<Feed>, inbox: 
             },
         }
     };
-    drop(sending);
+    drop((sending, sound, _tone));
     let _ = room.close().await;
     end
 }
@@ -299,10 +342,11 @@ async fn hear(track: RemoteAudioTrack, sid: TrackSid, person: String, others: Ar
     }
 }
 
-async fn tone(source: NativeAudioSource) {
+async fn tone(source: NativeAudioSource, muted: Arc<AtomicBool>) {
     let mut n = 0u32;
     loop {
-        let data: Vec<i16> = (0..480).map(|i| (((n + i) as f32 * 440. / 48_000. * std::f32::consts::TAU).sin() * 9_000.) as i16).collect();
+        let loud = if muted.load(Relaxed) { 0. } else { 9_000. };
+        let data: Vec<i16> = (0..480).map(|i| (((n + i) as f32 * 440. / 48_000. * std::f32::consts::TAU).sin() * loud) as i16).collect();
         n = (n + 480) % 48_000;
         // This waits while the queue is full, which keeps the pace
         let frame = AudioFrame { data: data.into(), sample_rate: 48_000, num_channels: 1, samples_per_channel: 480 };
@@ -341,7 +385,7 @@ impl Drop for Capture {
     }
 }
 
-async fn start_share(me: &LocalParticipant, pick: Pick, gone: UnboundedSender<()>) -> Result<(TrackSid, Capture, RtcVideoTrack), String> {
+async fn start_share(me: LocalParticipant, pick: Pick, gone: UnboundedSender<()>) -> Result<(TrackSid, Capture, RtcVideoTrack), String> {
     let source = NativeVideoSource::new(VideoResolution { width: SHARE_W as u32, height: SHARE_H as u32 }, true);
     let capture = Capture { stop: Default::default(), ended: Default::default() };
     let (stop, ended, sink) = (capture.stop.clone(), capture.ended.clone(), source.clone());
@@ -532,6 +576,28 @@ mod tests {
 
         ann.send(Command::Share(None));
         ben.wait("Ben sees the share end", |e| matches!(e, Event::Showing(None)));
+
+        // Muting does not wait for a share to start, and stopping one that is starting stops it
+        while ann.events.try_recv().is_ok() {}
+        for c in [Command::Share(Some(Pick::Test)), Command::Mute(true), Command::Share(None)] {
+            ann.send(c);
+        }
+        assert!(ann.call.as_ref().unwrap().muted.load(Relaxed));
+        let order = std::cell::RefCell::new(vec![]);
+        ann.wait("the share stops again", |e| {
+            match e {
+                Event::Sharing(on) => order.borrow_mut().push(if *on { "sharing" } else { "stopped" }),
+                Event::People(p) if p.iter().any(|p| p.me && p.muted) => order.borrow_mut().push("muted"),
+                _ => {}
+            }
+            matches!(e, Event::Sharing(false))
+        });
+        assert_eq!(order.borrow().first(), Some(&"muted"), "{order:?}");
+        assert_eq!(order.borrow().iter().filter(|o| **o != "muted").collect::<Vec<_>>(), [&"sharing", &"stopped"]);
+        // It may have been too short for Ben to see
+        std::thread::sleep(Duration::from_secs(1));
+        let shown = std::iter::from_fn(|| ben.events.try_recv().ok()).filter(|e| matches!(e, Event::Showing(_))).last();
+        assert!(matches!(shown, None | Some(Event::Showing(None))), "{shown:?}");
         ann.call = None;
         ann.wait("Ann leaves cleanly", |e| matches!(e, Event::Ended(None)));
         ben.wait("Ben sees Ann go", |e| matches!(e, Event::People(p) if p.len() == 1));
@@ -611,5 +677,18 @@ mod tests {
         ben.wait("the microphone is muted", |e| matches!(e, Event::People(p) if p[0].muted));
         ben.call = None;
         ben.wait("leaving works", |e| matches!(e, Event::Ended(None)));
+    }
+
+    /// Leaving at any moment while getting in ends the call, without waiting for the rest of it.
+    #[test]
+    #[ignore]
+    fn leaving_while_joining_works() {
+        let room = format!("brief-{}", std::process::id());
+        for wait in [0, 5, 20, 40, 80, 160] {
+            let mut ann = Guest::new(&room, "Ann");
+            std::thread::sleep(Duration::from_millis(wait));
+            ann.call = None;
+            ann.wait("it ends", |e| matches!(e, Event::Ended(None)));
+        }
     }
 }

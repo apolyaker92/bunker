@@ -312,8 +312,6 @@ pub struct Session {
     pub me: i64,
     /// What the community is called.
     pub title: String,
-    /// Bigger files need an admin's approval. 0 means none do.
-    pub approval: u64,
 }
 
 impl std::fmt::Debug for Session {
@@ -382,8 +380,6 @@ async fn ask<T: DeserializeOwned>(r: RequestBuilder) -> Answer<T> {
 struct Health {
     #[serde(default)]
     name: String,
-    #[serde(default, rename = "approvalBytes")]
-    approval: u64,
 }
 
 /// Asked first, so that a wrong address never sees the password or the key.
@@ -403,7 +399,7 @@ pub async fn resume(key: Key) -> Answer<Session> {
         user: Id,
     }
     let health = health(&key.server).await?;
-    let mut s = Session { base: key.server, token: key.token, me: 0, title: health.name, approval: health.approval };
+    let mut s = Session { base: key.server, token: key.token, me: 0, title: health.name };
     s.me = ask::<Me>(s.request(Method::GET, "auth/me")).await?.user.id;
     Ok(s)
 }
@@ -422,7 +418,7 @@ pub async fn enter(server: String, user: String, pass: String, invite: Option<St
         None => ("login", json!({ "username": user.trim(), "password": pass })),
     };
     let done: Entered = ask(HTTP.post(format!("{base}/api/auth/{path}")).json(&body)).await?;
-    Ok(Session { base: base.into(), token: done.token.into(), me: done.user.id, title: health.name, approval: health.approval })
+    Ok(Session { base: base.into(), token: done.token.into(), me: done.user.id, title: health.name })
 }
 
 /// What the server says about a file it took.

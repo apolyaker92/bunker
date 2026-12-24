@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 
 use crate::{
-    chat::{ApiError, ApiResult, Chat, chat},
+    chat::{ApiError, ApiResult, Chat, chat, internal},
     db::now_ms,
     AppState,
 };
@@ -116,39 +116,41 @@ fn new_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub(crate) async fn hash_password(password: String) -> Result<String, ApiError> {
+/// One check takes 19 MB, so only a few run at a time.
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+async fn hashing<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let turn = HASHING.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || {
-        Argon2::default()
-            .hash_password(password.as_bytes())
-            .map(|hash| hash.to_string())
+        // Kept until the work is done, even if whoever asked has hung up
+        let _turn = turn;
+        f()
     })
     .await
     .map_err(|error| eprintln!("password hashing task failed: {error}"))
-    .and_then(|hashed| {
-        hashed.map_err(|error| eprintln!("password hashing failed: {error}"))
-    })
-    .map_err(|()| {
-        ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "The server could not process that password. Try again in a moment.",
-        )
-    })
+    .ok()
 }
 
-async fn verify_password(password: String, stored: String) -> bool {
-    tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&stored).is_ok_and(|parsed| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &parsed)
-                .is_ok()
-        })
+pub(crate) async fn hash_password(password: String) -> Result<String, ApiError> {
+    let hashed = hashing(move || Argon2::default().hash_password(password.as_bytes()).map(|hash| hash.to_string())).await;
+    hashed.and_then(|h| h.map_err(|error| eprintln!("password hashing failed: {error}")).ok()).ok_or(ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "The server could not process that password. Try again in a moment.",
+    ))
+}
+
+/// Without a stored hash (no such account) this is as slow, so that it does not reveal which names exist.
+async fn verify_password(password: String, stored: Option<String>) -> bool {
+    hashing(move || {
+        let known = stored.is_some();
+        let stored = stored.unwrap_or_else(|| dummy_hash().to_owned());
+        let right = PasswordHash::new(&stored).is_ok_and(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok());
+        right && known
     })
     .await
     .unwrap_or(false)
 }
 
-/// A hash to check against when the username does not exist, so a wrong username
-/// takes as long as a wrong password and does not reveal which one it was.
 fn dummy_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
@@ -226,12 +228,25 @@ impl RegisterRequest {
     }
 }
 
-pub async fn register(
-    State(state): State<Arc<AppState>>,
-    ClientAddress(address): ClientAddress,
-    Json(request): Json<RegisterRequest>,
-) -> ApiResult<serde_json::Value> {
+pub async fn register(State(state): State<Arc<AppState>>, address: ClientAddress, Json(request): Json<RegisterRequest>) -> ApiResult<serde_json::Value> {
     let chat = chat(&state);
+    // The first account gets the server, so it is made with the setup code
+    if chat.setup_code.lock().map_or(true, |code| code.is_some()) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "This server is not set up yet. Whoever runs it has to do that first."));
+    }
+    create_account(chat, address, request).await
+}
+
+/// Refuses the names in `CHAT_OWNERS`: whoever had one would own the server.
+async fn ensure_not_reserved(chat: &Chat, name: &str) -> Result<(), ApiError> {
+    if !chat.owners.contains(&name.to_lowercase()) {
+        return Ok(());
+    }
+    let first = sqlx::query_scalar::<_, i64>("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&chat.db).await.map_err(internal)?;
+    if first != 0 { Ok(()) } else { Err(ApiError(StatusCode::FORBIDDEN, "That username is reserved for the server's owner.")) }
+}
+
+pub(crate) async fn create_account(chat: &Chat, ClientAddress(address): ClientAddress, request: RegisterRequest) -> ApiResult<serde_json::Value> {
     if !chat.allow(
         &format!("register:{address}"),
         10,
@@ -273,6 +288,7 @@ pub async fn register(
             "Passwords are 8 to 128 characters.",
         ));
     }
+    ensure_not_reserved(chat, &request.username).await?;
     let display_name = match &request.display_name {
         Some(name) => clean_display_name(name).ok_or(ApiError(
             StatusCode::BAD_REQUEST,
@@ -343,9 +359,6 @@ pub async fn register(
         }
     };
     let id: i64 = row.get("id");
-    if chat.owners.contains(&request.username.to_lowercase()) {
-        crate::moderation::apply_owners(chat).await;
-    }
     if !master {
         let _ = sqlx::query("UPDATE invites SET used_by = ? WHERE code_hash = ?")
             .bind(id)
@@ -378,15 +391,19 @@ pub async fn login(
     Json(request): Json<LoginRequest>,
 ) -> ApiResult<serde_json::Value> {
     let chat = chat(&state);
-    let user_key = format!("login:{}", request.username.to_lowercase());
+    let wrong = ApiError(StatusCode::UNAUTHORIZED, "Wrong username or password.");
+    let too_many = ApiError(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Wait a few minutes and try again.");
+    // Counted before the check and taken back if it was right, so that guesses sent all at once count too
     let address_key = format!("login-address:{address}");
-    if chat.blocked(&user_key, MAX_USER_FAILURES, FAILURE_WINDOW)
-        || chat.blocked(&address_key, MAX_ADDRESS_FAILURES, FAILURE_WINDOW)
-    {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many attempts. Wait a few minutes and try again.",
-        ));
+    if !chat.allow(&address_key, MAX_ADDRESS_FAILURES, FAILURE_WINDOW) {
+        return Err(too_many);
+    }
+    if !valid_username(&request.username) {
+        return Err(wrong);
+    }
+    let user_key = format!("login:{}", request.username.to_lowercase());
+    if !chat.allow(&user_key, MAX_USER_FAILURES, FAILURE_WINDOW) {
+        return Err(too_many);
     }
     let found = sqlx::query(
         "SELECT id, username, display_name, role, avatar_at, disabled_at, password_hash, timeout_until, owner FROM users WHERE username = ?",
@@ -398,20 +415,13 @@ pub async fn login(
         eprintln!("database error: {error}");
         ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The server had a database problem. Try again in a moment.")
     })?;
-    let stored = found.as_ref().map_or_else(
-        || dummy_hash().to_owned(),
-        |row| row.get::<String, _>("password_hash"),
-    );
+    let stored = found.as_ref().map(|row| row.get::<String, _>("password_hash"));
     let correct = verify_password(request.password, stored).await;
     let Some(row) = found.filter(|_| correct) else {
-        chat.record_failure(&user_key, FAILURE_WINDOW);
-        chat.record_failure(&address_key, FAILURE_WINDOW);
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "Wrong username or password.",
-        ));
+        return Err(wrong);
     };
     chat.clear(&user_key);
+    chat.take_back(&address_key);
     if row.get::<Option<i64>, _>("disabled_at").is_some() {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -469,16 +479,16 @@ pub async fn change_password(
 ) -> ApiResult<serde_json::Value> {
     let chat = chat(&state);
     let key = format!("pwchange:{}", user.id);
-    if chat.blocked(&key, 5, Duration::from_secs(15 * 60)) {
-        return Err(ApiError(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many wrong tries. Wait a few minutes and try again.",
-        ));
-    }
     if !valid_password(&request.new_password) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "The new password needs 8 to 128 characters.",
+        ));
+    }
+    if !chat.allow(&key, 5, Duration::from_secs(15 * 60)) {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many wrong tries. Wait a few minutes and try again.",
         ));
     }
     let stored = sqlx::query("SELECT password_hash FROM users WHERE id = ?")
@@ -490,20 +500,19 @@ pub async fn change_password(
             ApiError(StatusCode::INTERNAL_SERVER_ERROR, "The server had a database problem. Try again in a moment.")
         })?
         .get::<String, _>("password_hash");
-    if !verify_password(request.current_password.clone(), stored).await {
-        chat.record_failure(&key, Duration::from_secs(15 * 60));
+    if !verify_password(request.current_password.clone(), Some(stored)).await {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             "That is not your current password.",
         ));
     }
+    chat.clear(&key);
     if request.new_password == request.current_password {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "Pick a password that is different from the current one.",
         ));
     }
-    chat.clear(&key);
     let hash = hash_password(request.new_password).await?;
     let failed = |error: sqlx::Error| {
         eprintln!("database error: {error}");
@@ -618,6 +627,9 @@ pub async fn update_me(
             StatusCode::TOO_MANY_REQUESTS,
             "Slow down. Try again in a minute.",
         ));
+    }
+    if let Some(name) = username.as_deref().filter(|_| !user.owner) {
+        ensure_not_reserved(chat, name).await?;
     }
     let result = sqlx::query(
         "UPDATE users SET username = COALESCE(?, username), \

@@ -69,6 +69,8 @@ struct App {
     devices: [Vec<(String, String)>; 2],
     /// Someone is calling us.
     ring: Option<Ring>,
+    /// Whose calls we did not want, and since when.
+    not_now: HashMap<i64, Instant>,
     feed: Arc<Feed>,
     started: Instant,
     /// The window is the one in use. Pictures only move then.
@@ -89,6 +91,8 @@ struct Ring {
 }
 /// How long a call rings.
 const RINGS: Duration = Duration::from_secs(30);
+/// How long someone who heard "Not now" does not ring here.
+const QUIET: Duration = Duration::from_secs(60);
 
 /// The sign-in screen.
 #[derive(Default)]
@@ -454,6 +458,7 @@ impl App {
             keep: Keep::Nowhere,
             devices: Default::default(),
             ring: None,
+            not_now: HashMap::new(),
             feed: Arc::default(),
             started: Instant::now(),
             focused: true,
@@ -640,7 +645,10 @@ impl App {
             Message::CloseNote => self.note = None,
             Message::Tab(back) => return if back { operation::focus_previous() } else { operation::focus_next() },
             Message::Frame => {}
-            Message::Focused(on) => self.focused = on,
+            Message::Focused(on) => {
+                self.focused = on;
+                return self.seen();
+            }
             Message::Capture => return window::latest().and_then(window::screenshot).map(Message::Captured),
             Message::Captured(shot) => {
                 if let Some((_, path)) = &self.shot {
@@ -927,7 +935,7 @@ impl App {
                 if let Some(e) = h.editing.as_ref().filter(|e| e.channel == id) {
                     let (id, text) = (e.id, written(&e.text));
                     let old = h.logs.get(&e.channel).and_then(|l| l.msgs.get(&id));
-                    if old.is_none_or(|m| m.content == text) {
+                    if old.is_some_and(|m| m.content == text) {
                         h.editing = None;
                     } else if text.is_empty() && old.is_some_and(|m| m.attachment.is_none()) {
                         h.editing = None;
@@ -1006,12 +1014,7 @@ impl App {
                 }
             }
             Message::Attach(id, paths) => return self.ask(net::look(paths), move |found| Message::Looked(id, found)),
-            Message::Looked(id, (mut files, mut wrong)) => {
-                let most = h.s.approval;
-                if most > 0 && !h.admin() && files.iter().any(|f| f.size > most) {
-                    files.retain(|f| f.size <= most);
-                    wrong = Some(format!("Files over {} need an admin's approval here, and this app can't ask for that yet.", size(most)));
-                }
+            Message::Looked(id, (files, mut wrong)) => {
                 let all = &mut h.drafts.entry(id).or_default().files;
                 all.extend(files);
                 if all.len() > FILES {
@@ -1223,10 +1226,10 @@ impl App {
         self.ask(s.history(id, None), move |a| Message::History(id, None, a))
     }
 
-    /// Marks the open channel as read, if it is on screen.
+    /// Marks the open channel as read, if someone is looking at it.
     fn seen(&mut self) -> Task<Message> {
-        let view = self.view;
-        let Some(h) = self.home.as_mut().filter(|_| view == View::Chat) else { return Task::none() };
+        let looking = self.focused && self.view == View::Chat;
+        let Some(h) = self.home.as_mut().filter(|_| looking) else { return Task::none() };
         let Some(id) = h.now else { return Task::none() };
         let Some(last) = h.logs.get(&id).filter(|l| l.fresh).and_then(|l| l.msgs.keys().next_back().copied()) else { return Task::none() };
         match h.channels.iter_mut().find(|c| c.id == id) {
@@ -1257,9 +1260,11 @@ impl App {
         use iced::futures::StreamExt;
         let all = iced::futures::stream::iter(need).map(move |path| {
             let s = s.clone();
+            // Everyone gets everyone's, so nobody may make them big
+            let room = if path.starts_with("users/") { FACE_ROOM } else { ROOM };
             async move {
                 let bytes = s.picture(path.clone()).await;
-                let p = tokio::task::spawn_blocking(move || bytes.and_then(|b| decode(&b))).await;
+                let p = tokio::task::spawn_blocking(move || bytes.and_then(|b| decode(&b, room))).await;
                 (path, p.ok().flatten())
             }
         });
@@ -1439,6 +1444,10 @@ impl App {
         if self.ring.is_some() || h.voice.get(&h.s.me) == Some(&channel) {
             return Task::none();
         }
+        self.not_now.retain(|_, at| at.elapsed() < QUIET);
+        if self.not_now.contains_key(&from) {
+            return Task::none();
+        }
         let s = h.s.clone();
         let known = h.channel(channel).is_some();
         self.ring = Some(Ring { channel, from, name, until: Instant::now() + RINGS });
@@ -1500,8 +1509,11 @@ impl App {
             Message::Answer(yes) => {
                 let ring = self.ring.take();
                 self.hush();
-                if let Some(r) = ring.filter(|_| yes) {
-                    return self.update(Message::Join(r.channel));
+                if let Some(r) = ring {
+                    if yes {
+                        return self.update(Message::Join(r.channel));
+                    }
+                    self.not_now.insert(r.from, Instant::now());
                 }
             }
             _ => {}
@@ -2239,13 +2251,25 @@ fn reaction_picture(emoji: &str) -> Option<String> {
     emoji.strip_prefix("gif:").or(emoji.strip_prefix("stk:")).or(emoji.strip_prefix("emo:")).map(|id| format!("media/{id}"))
 }
 
+/// The most memory a picture may take while it is unpacked: a small file can claim to be an enormous one.
+const ROOM: u64 = 256 << 20;
+const FACE_ROOM: u64 = 16 << 20;
+
 /// Unpacks a picture and shrinks it to what is ever shown.
-fn decode(bytes: &[u8]) -> Option<Picture> {
+fn decode(bytes: &[u8], room: u64) -> Option<Picture> {
     use ::image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-    let mut r = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
-    // A small file can claim to be an enormous picture
+    // Big ones wait for each other
+    static BIG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let reader = || ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok();
+    let (w, h) = reader()?.into_dimensions().ok()?;
+    let size = u64::from(w) * u64::from(h) * 4;
+    if size > room {
+        return None;
+    }
+    let _turn = (size > FACE_ROOM).then(|| BIG.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let mut r = reader()?;
     let mut limits = Limits::default();
-    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(16_000), Some(16_000), Some(256 << 20));
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(16_000), Some(16_000), Some(room));
     r.limits(limits.clone());
     if r.format() == Some(::image::ImageFormat::Gif)
         && let Some(p) = decode_moving(bytes, limits)
@@ -2253,6 +2277,10 @@ fn decode(bytes: &[u8]) -> Option<Picture> {
         return Some(p);
     }
     let mut decoder = r.into_decoder().ok()?;
+    // The library itself does not hold what it gives us against the limit
+    if decoder.total_bytes() > room {
+        return None;
+    }
     let turn = decoder.orientation().ok()?;
     let mut all = DynamicImage::from_decoder(decoder).ok()?;
     all.apply_orientation(turn);
@@ -2311,7 +2339,7 @@ fn read_picture(path: &std::path::Path) -> Result<(Vec<u8>, Picture), String> {
         return Err("That picture is too big. Use one under 16 MB.".into());
     }
     let bytes = std::fs::read(path).map_err(wrong)?;
-    let shown = decode(&bytes).ok_or("That is not a picture this app knows. Use PNG, JPEG, WebP or GIF.")?;
+    let shown = decode(&bytes, ROOM).ok_or("That is not a picture this app knows. Use PNG, JPEG, WebP or GIF.")?;
     Ok((bytes, shown))
 }
 

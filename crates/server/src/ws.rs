@@ -100,7 +100,9 @@ async fn serve(state: Arc<AppState>, mut socket: WebSocket) {
                         let Ok(frame) = serde_json::from_str::<Value>(&text) else { continue };
                         match frame["type"].as_str() {
                             Some("foreground") if mobile => {
-                                if let Some(active) = frame["active"].as_bool() {
+                                if let Some(active) = frame["active"].as_bool()
+                                    && chat.allow(&format!("foreground:{}", user.id), 10, Duration::from_secs(10))
+                                {
                                     chat.hub.set_mobile_foreground(user.id, &user.session, active);
                                 }
                             }

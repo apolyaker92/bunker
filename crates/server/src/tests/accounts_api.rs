@@ -525,3 +525,20 @@ async fn accounts_need_the_invite_code_and_the_first_is_admin() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn guesses_sent_all_at_once_are_counted_too() {
+    let app = chat_app().await;
+    register(&app, "ann").await;
+    let guess = |password: String| {
+        let app = app.clone();
+        async move { call(&app, "POST", "/api/auth/login", None, Some(serde_json::json!({ "username": "ann", "password": password }))).await.0 }
+    };
+    // Being right leaves the tries as they were
+    for _ in 0..10 {
+        assert_eq!(guess("correct horse".into()).await, StatusCode::OK);
+    }
+    let all = futures_util::future::join_all((0..20).map(|n| guess(format!("a wrong one {n}")))).await;
+    assert_eq!(all.iter().filter(|s| **s == StatusCode::UNAUTHORIZED).count(), 8);
+    assert_eq!(all.iter().filter(|s| **s == StatusCode::TOO_MANY_REQUESTS).count(), 12);
+}

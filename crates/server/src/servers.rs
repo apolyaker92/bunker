@@ -36,8 +36,12 @@ pub async fn ring(
     }
     let target: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE id = ? AND disabled_at IS NULL")
         .bind(request.user_id).fetch_optional(&chat.db).await.map_err(internal)?;
-    if target.is_none() || request.user_id == user.id || crate::access::audience(chat, request.channel_id).await.is_some_and(|people| !people.contains(&request.user_id)) {
+    if target.is_none() || request.user_id == user.id || crate::access::audience(chat, request.channel_id).await?.is_some_and(|people| !people.contains(&request.user_id)) {
         return Err(ApiError(StatusCode::NOT_FOUND, "That person cannot join this channel."));
+    }
+    let minute = std::time::Duration::from_secs(60);
+    if !chat.allow(&format!("ring:{}:{}", user.id, request.user_id), 3, minute) || !chat.allow(&format!("ring:{}", user.id), 10, minute) {
+        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "You rang a moment ago. Give it a minute."));
     }
     let name: String = sqlx::query_scalar("SELECT CASE WHEN dm = 1 THEN 'Direct call' ELSE name END FROM channels WHERE id = ?")
         .bind(request.channel_id).fetch_one(&chat.db).await.map_err(internal)?;
@@ -422,6 +426,7 @@ pub async fn remove_member(
         chat.hub.publish(json!({"type":"voice_admin","action":"kick","userId":target,"by":user.id,"audience":[target]}));
         chat.hub.publish(crate::chat::voice_left(target, "kicked"));
     }
+    chat.calls.check.notify_one();
     for channel in channels {
         chat.hub
             .publish(json!({"type":"channel_delete","id":channel,"audience":[target]}));

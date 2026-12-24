@@ -62,6 +62,7 @@ pub struct Chat {
     pub media_dir: std::path::PathBuf,
     /// Usernames (lowercase) that are owners: permanent admins nobody can demote.
     pub owners: Vec<String>,
+    pub uploading: crate::burst::Uploading,
     limiter: Mutex<Limiter>,
 }
 
@@ -89,6 +90,7 @@ impl Chat {
             data_dir: None,
             media_dir: std::env::temp_dir().join(format!("chat-media-{suffix}")),
             owners: Vec::new(),
+            uploading: Default::default(),
             limiter: Mutex::new(Limiter::default()),
         }
     }
@@ -129,16 +131,10 @@ impl Chat {
             .map_or(true, |mut limiter| limiter.allow(key, max, window))
     }
 
-    /// True when `key` already has `max` failures within `window` (does not count one).
-    pub fn blocked(&self, key: &str, max: usize, window: Duration) -> bool {
-        self.limiter
-            .lock()
-            .is_ok_and(|mut limiter| limiter.count(key, window) >= max)
-    }
-
-    pub fn record_failure(&self, key: &str, window: Duration) {
-        if let Ok(mut limiter) = self.limiter.lock() {
-            limiter.record(key, window);
+    /// Uncounts the latest use of `key`.
+    pub fn take_back(&self, key: &str) {
+        if let Ok(mut limiter) = self.limiter.lock() && let Some((_, uses)) = limiter.hits.get_mut(key) {
+            uses.pop_back();
         }
     }
 
@@ -1085,24 +1081,27 @@ pub async fn mark_read(
 ) -> ApiResult<serde_json::Value> {
     let chat = chat(&state);
     crate::access::ensure_read(chat, &user, channel_id).await?;
-    sqlx::query(
-        "INSERT INTO read_state (user_id, channel_id, last_read_id) VALUES (?, ?, ?) \
-         ON CONFLICT(user_id, channel_id) DO UPDATE \
-         SET last_read_id = MAX(last_read_id, excluded.last_read_id)",
+    // No further than the newest message, and only forwards: otherwise anyone could flood everyone with news of it
+    let read: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO read_state (user_id, channel_id, last_read_id) \
+         VALUES (?1, ?2, MIN(?3, (SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id = ?2))) \
+         ON CONFLICT(user_id, channel_id) DO UPDATE SET last_read_id = excluded.last_read_id \
+         WHERE excluded.last_read_id > last_read_id RETURNING last_read_id",
     )
     .bind(user.id)
     .bind(channel_id)
     .bind(request.message_id.max(0))
-    .execute(&chat.db)
+    .fetch_optional(&chat.db)
     .await
     .map_err(internal)?;
+    let Some(read) = read else { return Ok(Json(json!({ "ok": true }))) };
     // Others see "seen by" update live.
     crate::access::publish(
         chat,
         channel_id,
         json!({
             "type": "read", "channelId": channel_id, "userId": user.id,
-            "messageId": request.message_id.max(0),
+            "messageId": read,
         }),
     )
     .await;

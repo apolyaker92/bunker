@@ -7,11 +7,15 @@ use tokio::{net::TcpStream, sync::Notify, time::timeout};
 
 use crate::{chat::Chat, settings::Settings};
 
+/// How long until the program is started, or looked for, again.
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 const PROGRAM: &str = if cfg!(windows) { "livekit-server.exe" } else { "livekit-server" };
 
 #[derive(Default)]
 pub struct Calls {
     pub changed: Notify,
+    /// Someone may have to leave a call.
+    pub check: Notify,
 }
 
 /// Where the program is: next to this one, with the data, or where the system looks for programs.
@@ -66,24 +70,26 @@ pub async fn keep(chat: Arc<Chat>) {
             },
             None => None,
         };
+        let same = |new: &Settings| config(new) == config(&settings) && new.run_livekit == settings.run_livekit;
         let ended = async {
             match &mut child {
                 Some(c) => {
                     let end = c.wait().await;
                     eprintln!("the call server stopped ({}). See livekit.log in the data folder.", end.map_or_else(|e| e.to_string(), |s| s.to_string()));
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(AGAIN).await;
                 }
                 // The program may be put there any time
-                None if settings.run_livekit => tokio::time::sleep(Duration::from_secs(5)).await,
+                None if settings.run_livekit => tokio::time::sleep(AGAIN).await,
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
-            () = ended => {}
-            () = chat.calls.changed.notified() => {
-                // Nothing that LiveKit reads may have changed
-                while config(&chat.settings()) == config(&settings) && chat.settings().run_livekit == settings.run_livekit {
-                    chat.calls.changed.notified().await;
+        {
+            tokio::pin!(ended);
+            loop {
+                tokio::select! {
+                    () = &mut ended => break,
+                    // Most settings are nothing to LiveKit
+                    () = chat.calls.changed.notified() => if !same(&chat.settings()) { break },
                 }
             }
         }
@@ -123,6 +129,35 @@ async fn write_private(path: &std::path::Path, text: String) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn another_setting_does_not_stop_the_looking_after() {
+        let mut chat = Chat::new(crate::db::open_memory().await.unwrap(), "invite-code-for-tests".into()).having(|s| {
+            s.voice = Some(crate::voice::VoiceConfig { api_key: "k".into(), api_secret: "s".into(), public_url: None, livekit_port: 7880 });
+            s.run_livekit = true;
+        });
+        if program(&chat).is_some() {
+            return; // LiveKit is installed here, and a test must not start it
+        }
+        let dir = chat.media_dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        chat.data_dir = Some(dir.clone());
+        let chat = Arc::new(chat);
+        let task = tokio::spawn(keep(chat.clone()));
+        tokio::time::sleep(AGAIN / 2).await;
+        chat.calls.changed.notify_one();
+        tokio::time::sleep(AGAIN).await;
+        // It is no program, but that it is tried shows that someone is still looking
+        std::fs::write(dir.join(PROGRAM), "").unwrap();
+        let tried = async {
+            while !dir.join("livekit.yaml").exists() {
+                tokio::time::sleep(AGAIN).await;
+            }
+        };
+        timeout(Duration::from_secs(5), tried).await.expect("nobody looks for the program any more");
+        task.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_call_server_is_as_open_as_this_one() {

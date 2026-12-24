@@ -115,7 +115,7 @@ pub async fn finish(State(state): State<Arc<AppState>>, address: ClientAddress, 
         new.insert("addr", format!("{}:{port}", if request.others { "0.0.0.0" } else { "127.0.0.1" }));
     }
     let account = RegisterRequest::new(request.username, request.password, chat.settings().invite_code.clone());
-    let made = accounts::register(State(state.clone()), address, Json(account)).await?;
+    let made = accounts::create_account(chat, address, account).await?;
     let id = made.0["user"]["id"].as_i64().unwrap_or_default();
     sqlx::query("UPDATE users SET founder = 1, owner = 1 WHERE id = ?").bind(id).execute(&chat.db).await.map_err(internal)?;
     if let Ok(mut code) = chat.setup_code.lock() {

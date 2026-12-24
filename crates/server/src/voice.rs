@@ -3,7 +3,7 @@
 
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -13,14 +13,18 @@ use axum::{
 };
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::{
     AppState,
     accounts::AuthUser,
-    chat::{ApiError, ApiResult, chat, internal},
+    chat::{ApiError, ApiResult, Chat, chat, internal},
+    settings::Settings,
 };
 
-const TOKEN_TTL_SECS: u64 = 3600;
+/// Only for getting in. LiveKit gives people who are inside new ones.
+const TOKEN_TTL_SECS: u64 = 60;
+const CHECK_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct VoiceConfig {
@@ -111,7 +115,7 @@ pub async fn issue_token(
     let mut device = [0u8; 4];
     rand::fill(&mut device);
     let device: String = device.iter().map(|b| format!("{b:02x}")).collect();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    let now = now_secs();
     let room = format!("voice-{id}");
     let claims = Claims {
         iss: config.api_key.clone(),
@@ -129,6 +133,65 @@ pub async fn issue_token(
         format!("ws://{host}:{}", config.livekit_port)
     });
     Ok(Json(TokenResponse { url, token, room }))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Asks LiveKit's own API to do something.
+async fn livekit(s: &Settings, what: &str, grant: Value, body: Value) -> Option<Value> {
+    static HTTP: std::sync::LazyLock<Option<reqwest::Client>> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).build().ok()
+    });
+    let v = s.voice.as_ref()?;
+    let base = match v.public_url.as_deref().filter(|_| !s.run_livekit) {
+        Some(url) => url.replacen("ws", "http", 1),
+        None => format!("http://127.0.0.1:{}", v.livekit_port),
+    };
+    let claims = json!({ "iss": v.api_key, "nbf": now_secs(), "exp": now_secs() + 60, "video": grant });
+    let token = encode(&Header::new(Algorithm::HS256), &claims, &EncodingKey::from_secret(v.api_secret.as_bytes())).ok()?;
+    let url = format!("{}/twirp/livekit.RoomService/{what}", base.trim_end_matches('/'));
+    HTTP.as_ref()?.post(url).bearer_auth(token).json(&body).send().await.ok()?.error_for_status().ok()?.json().await.ok()
+}
+
+/// Takes someone, or everyone who may not be there, out of a channel's room. Their app is asked to leave as well,
+/// but it may not be ours.
+async fn clear(chat: &Chat, channel_id: i64, only: Option<i64>) {
+    let s = chat.settings();
+    let room = format!("voice-{channel_id}");
+    let grant = json!({ "roomAdmin": true, "room": room });
+    let Some(all) = livekit(&s, "ListParticipants", grant.clone(), json!({ "room": room })).await else { return };
+    for who in all["participants"].as_array().into_iter().flatten().filter_map(|p| p["identity"].as_str()) {
+        let Some(id) = who.split('-').next().and_then(|id| id.parse().ok()) else { continue };
+        let out = match only {
+            Some(only) => id == only,
+            None => !crate::access::may_stay(chat, id, channel_id).await,
+        };
+        if out {
+            livekit(&s, "RemoveParticipant", grant.clone(), json!({ "room": room, "identity": who })).await;
+        }
+    }
+}
+
+pub async fn remove(chat: &Chat, user_id: i64, channel_id: i64) {
+    clear(chat, channel_id, Some(user_id)).await;
+}
+
+async fn check(chat: &Chat) {
+    let Some(all) = livekit(&chat.settings(), "ListRooms", json!({ "roomList": true }), json!({})).await else { return };
+    for id in all["rooms"].as_array().into_iter().flatten().filter_map(|r| r["name"].as_str()?.strip_prefix("voice-")?.parse().ok()) {
+        clear(chat, id, None).await;
+    }
+}
+
+/// Keeps people out of calls they may no longer be in, for as long as this is awaited. LiveKit lets someone back in
+/// with a pass they got inside, so asking once is not enough.
+pub async fn guard(chat: Arc<Chat>) {
+    loop {
+        check(&chat).await;
+        let _ = tokio::time::timeout(CHECK_EVERY, chat.calls.check.notified()).await;
+    }
 }
 
 #[cfg(test)]

@@ -376,7 +376,6 @@ async function settings() {
     el("h2", "Files and messages"),
     form("form", [
       number("Biggest file, in MB", "maxUploadMb", "0 means no limit."),
-      number("Files bigger than this many GB need an admin", "approvalGb", "0 means they never do."),
       number("Pause uploads after this many GB", "burstGb", "Stops someone from filling your disk. 0 means never."),
       number("within this many minutes", "burstMinutes"),
       number("Delete messages and files after this many days", "retentionDays", "0 keeps everything. Pinned messages stay. What is deleted can't be brought back."),

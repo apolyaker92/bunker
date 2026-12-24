@@ -22,13 +22,12 @@ const MIN_INVITE_CODE: usize = 12;
 const GB: u64 = 1 << 30;
 
 /// Every setting: its name in the database and the dashboard, and its environment variable.
-const KEYS: [(&str, &str); 13] = [
+const KEYS: [(&str, &str); 12] = [
     ("name", "CHAT_NAME"),
     ("inviteCode", "CHAT_INVITE_CODE"),
     ("addr", "CHAT_ADDR"),
     ("retentionDays", "CHAT_RETENTION_DAYS"),
     ("maxUploadMb", "CHAT_MAX_UPLOAD_MB"),
-    ("approvalGb", "CHAT_APPROVAL_GB"),
     ("burstGb", "CHAT_UPLOAD_BURST_GB"),
     ("burstMinutes", "CHAT_UPLOAD_BURST_MINUTES"),
     ("giphyKeys", "GIPHY_API_KEYS"),
@@ -50,8 +49,6 @@ pub struct Settings {
     pub retention_days: i64,
     /// The biggest file, in bytes (0: any).
     pub max_upload: u64,
-    /// Files over this many bytes need an admin's approval (0: never).
-    pub approval_bytes: u64,
     /// Uploads stop when this many bytes arrive within the window (0: never).
     pub burst_bytes: u64,
     pub burst_window_ms: i64,
@@ -72,7 +69,6 @@ impl Settings {
             addr: DEFAULT_ADDR.parse().expect("an address"),
             retention_days: 0,
             max_upload: 0,
-            approval_bytes: 0,
             burst_bytes: 0,
             burst_window_ms: 60 * 60 * 1000,
             giphy_keys: vec![],
@@ -116,7 +112,6 @@ impl Settings {
             addr: addr.parse().map_err(|_| "The address to answer on looks like 0.0.0.0:3001.")?,
             retention_days: number("retentionDays", 0, 36_500, "Days are a whole number. 0 keeps everything.")? as i64,
             max_upload: number("maxUploadMb", 0, 1 << 30, "The biggest file is a whole number of MB. 0 means no limit.")? << 20,
-            approval_bytes: number("approvalGb", 10, 1 << 20, "The size that needs approval is a whole number of GB. 0 means never.")? * GB,
             burst_bytes: number("burstGb", 10, 1 << 20, "The upload limit is a whole number of GB. 0 means none.")? * GB,
             burst_window_ms: number("burstMinutes", 60, 100_000, "Minutes are a whole number.")?.max(1) as i64 * 60_000,
             giphy_keys: get("giphyKeys").split(|c: char| c == ',' || c.is_whitespace()).filter(|k| !k.is_empty()).map(str::to_owned).collect(),
@@ -143,7 +138,6 @@ impl Settings {
             "addr": self.addr.to_string(),
             "retentionDays": self.retention_days,
             "maxUploadMb": self.max_upload >> 20,
-            "approvalGb": self.approval_bytes / GB,
             "burstGb": self.burst_bytes / GB,
             "burstMinutes": self.burst_window_ms / 60_000,
             "giphyKeys": self.giphy_keys.len(),
@@ -199,6 +193,15 @@ pub async fn load(db: &SqlitePool, env: impl Fn(&str) -> Option<String>) -> Resu
     Ok(Settings::read(&values, fixed)?)
 }
 
+fn can_answer(new: std::net::SocketAddr, old: std::net::SocketAddr) -> std::io::Result<()> {
+    // Our own port is taken, by us
+    let at = std::net::SocketAddr::new(new.ip(), if new.port() == old.port() { 0 } else { new.port() });
+    let socket = if at.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(at)
+}
+
 /// Changes settings: all of them, or none if something is wrong. They count at once.
 pub async fn change(chat: &Chat, new: Values) -> Result<(), ApiError> {
     let _one = chat.changing.lock().await;
@@ -210,8 +213,12 @@ pub async fn change(chat: &Chat, new: Values) -> Result<(), ApiError> {
     values.entry("inviteCode").or_insert_with(|| old.invite_code.clone());
     values.extend(new.clone());
     let read = Settings::read(&values, old.fixed.clone()).map_err(|why| ApiError(StatusCode::BAD_REQUEST, why))?;
-    store(&chat.db, &new).await.map_err(internal)?;
     let moved = read.addr != old.addr;
+    if moved {
+        // Kept without trying, a bad one would stop the server from starting again
+        can_answer(read.addr, old.addr).map_err(|_| ApiError(StatusCode::BAD_REQUEST, "The server can't use that port. Another program may have it already."))?;
+    }
+    store(&chat.db, &new).await.map_err(internal)?;
     chat.set_settings(read);
     chat.calls.changed.notify_one();
     if moved {
@@ -291,7 +298,7 @@ mod tests {
         };
         let plain = read(&[]).ok().unwrap();
         assert!(!plain.other_computers() && plain.voice.is_none());
-        assert_eq!((plain.approval_bytes, plain.burst_bytes), (10 * GB, 10 * GB));
+        assert_eq!(plain.burst_bytes, 10 * GB);
         for bad in [
             ("inviteCode", "short"),
             ("addr", "everywhere"),

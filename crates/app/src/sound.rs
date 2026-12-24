@@ -376,6 +376,9 @@ impl Cleaner {
                     problem = Err("This computer is too busy for the noise filter. The simple one is used for this call.");
                 }
             }
+            if muted {
+                now.fill(0);
+            }
             out(now);
         }
         problem
@@ -397,7 +400,7 @@ pub struct Sound {
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
-    muted: AtomicBool,
+    muted: Arc<AtomicBool>,
     plain: AtomicBool,
 }
 
@@ -414,15 +417,12 @@ impl Drop for Sound {
 
 impl Sound {
     /// Sends the microphone to `mic`, and says what is wrong if something is.
-    pub fn open(mic: NativeAudioSource, tell: impl Fn(&'static str) + Send + 'static) -> Self {
-        let s = Self { others: Arc::default(), shared: Arc::default() };
+    pub fn open(mic: NativeAudioSource, muted: Arc<AtomicBool>, tell: impl Fn(&'static str) + Send + 'static) -> Self {
+        let s = Self { others: Arc::default(), shared: Arc::new(Shared { muted, ..Default::default() }) };
         *HERE.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&s.others);
         let (others, shared) = (s.others.clone(), s.shared.clone());
         let _ = std::thread::Builder::new().name("sound".into()).spawn(move || run(&others, &shared, &mic, tell));
         s
-    }
-    pub fn mute(&self, on: bool) {
-        self.shared.muted.store(on, Relaxed);
     }
     pub fn filter(&self, on: bool) {
         self.shared.plain.store(!on, Relaxed);
@@ -674,7 +674,7 @@ mod tests {
         let hiss = noise(RATE as usize, 0.05);
         let (_, mut c) = cleaned(&hiss, true);
         assert!(c.filter.is_some());
-        c.hears(&hiss[..HOP], true, true, |_| {}).unwrap();
+        c.hears(&hiss[..HOP], true, true, |o| assert!(o.iter().all(|s| *s == 0), "muted is silent")).unwrap();
         assert!(c.filter.is_some(), "kept for when we talk again");
         c.hears(&hiss[..HOP], false, false, |_| {}).unwrap();
         assert!(c.filter.is_none(), "its memory is given back");

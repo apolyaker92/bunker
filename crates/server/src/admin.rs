@@ -150,6 +150,7 @@ pub async fn set_disabled(
         }
         chat.hub
             .publish(json!({ "type": "account_disabled", "userId": target }));
+        chat.calls.check.notify_one();
     }
     chat.hub.publish(json!({
         "type": "user_update", "userId": target, "disabled": request.disabled,
@@ -338,6 +339,7 @@ pub async fn delete_channel(
             ));
         }
     }
+    let audience = crate::access::audience(chat, id).await?;
     // Anyone still in a deleted voice channel is taken out of it, and their app is
     // told to hang up: clearing who is where alone left them talking in the call
     // of a channel that no longer exists.
@@ -347,7 +349,6 @@ pub async fn delete_channel(
             chat.hub.publish(voice_event(member, None));
         }
     }
-    let audience = crate::access::audience(chat, id).await;
     // Its messages and read markers go with it (ON DELETE CASCADE).
     sqlx::query("DELETE FROM channels WHERE id = ?")
         .bind(id)
@@ -358,6 +359,7 @@ pub async fn delete_channel(
         Some(people) => json!({ "type": "channel_delete", "id": id, "audience": people }),
         None => json!({ "type": "channel_delete", "id": id }),
     });
+    chat.calls.check.notify_one();
     crate::moderation::audit(
         chat,
         user.id,
@@ -376,8 +378,7 @@ pub struct VoiceAdminRequest {
     user_id: i64,
 }
 
-/// Removes someone from voice or mutes them once. The server updates who is in
-/// the channel; the person's own app does the actual leaving or muting.
+/// Removes someone from a call, or mutes them once. Muting is up to their own app.
 pub async fn voice_admin(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -401,6 +402,8 @@ pub async fn voice_admin(
         chat.hub.set_voice(request.user_id, None);
         chat.hub
             .publish(crate::chat::voice_left(request.user_id, "kicked"));
+        let (chat, who) = (state.chat.clone(), request.user_id);
+        tokio::spawn(async move { crate::voice::remove(&chat, who, current.channel_id).await });
     } else {
         let muted = crate::chat::VoiceState {
             muted: true,

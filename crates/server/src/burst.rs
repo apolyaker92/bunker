@@ -2,8 +2,7 @@
 //! (10 GB in an hour by default), every upload stops until an admin has looked
 //! at the upload history and switched uploads back on.
 //!
-//! Admins' own uploads and files an admin approved do not count toward the
-//! total; they are still in the history.
+//! Admins' own uploads do not count toward the total; they are still in the history.
 
 use std::sync::Arc;
 
@@ -82,6 +81,69 @@ pub async fn recent_counted(chat: &Chat) -> Result<u64, ApiError> {
     Ok(total.max(0) as u64)
 }
 
+/// The uploads going on now. They are in the log only once they are done.
+#[derive(Default)]
+pub struct Uploading {
+    bytes: std::sync::Mutex<Bytes>,
+    /// Held while an upload moves from here to the log, so that nobody counts it twice or not at all.
+    logging: tokio::sync::Mutex<()>,
+}
+#[derive(Default)]
+struct Bytes {
+    /// Of uploads that are not done.
+    going: i64,
+    /// Of all uploads since the start, except those that failed.
+    ever: i64,
+}
+
+/// One upload's share of the total. Dropping it before `record_upload` gives it back.
+pub struct Counted<'a> {
+    all: &'a Uploading,
+    counted: bool,
+    size: i64,
+    /// What to add to `ever` for the total within the window.
+    before: i64,
+    kept: bool,
+}
+
+impl<'a> Counted<'a> {
+    pub async fn start(chat: &'a Chat, counted: bool) -> Result<Self, ApiError> {
+        let _one = chat.uploading.logging.lock().await;
+        let logged = if counted { recent_counted(chat).await? as i64 } else { 0 };
+        let bytes = chat.uploading.lock();
+        Ok(Self { all: &chat.uploading, counted, size: 0, before: logged + bytes.going - bytes.ever, kept: false })
+    }
+
+    /// Takes in more, and says how much everyone has sent within the window.
+    pub fn add(&mut self, size: usize) -> u64 {
+        if !self.counted {
+            return 0;
+        }
+        let size = size as i64;
+        self.size += size;
+        let mut bytes = self.all.lock();
+        bytes.going += size;
+        bytes.ever += size;
+        (self.before + bytes.ever).max(0) as u64
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        let mut bytes = self.all.lock();
+        bytes.going -= self.size;
+        if !self.kept {
+            bytes.ever -= self.size;
+        }
+    }
+}
+
+impl Uploading {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Bytes> {
+        self.bytes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Stops all uploads and tells everyone (admins act on it).
 pub async fn trip(chat: &Chat, reason: &str) {
     let changed = sqlx::query(
@@ -105,24 +167,24 @@ pub async fn record_upload(
     user: &AuthUser,
     name: &str,
     size: u64,
-    counted: bool,
-    approved: bool,
-    baseline: u64,
+    mut upload: Counted<'_>,
 ) {
+    let _one = chat.uploading.logging.lock().await;
     let _ = sqlx::query(
-        "INSERT INTO upload_log (user_id, name, size, counted, approved, by_admin, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO upload_log (user_id, name, size, counted, by_admin, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(user.id)
     .bind(name)
     .bind(size as i64)
-    .bind(counted)
-    .bind(approved)
+    .bind(upload.counted)
     .bind(user.role == "admin")
     .bind(now_ms())
     .execute(&chat.db)
     .await;
-    if counted && chat.settings().burst_bytes > 0 && baseline + size >= chat.settings().burst_bytes {
+    upload.kept = true;
+    let most = chat.settings().burst_bytes;
+    if upload.counted && most > 0 && recent_counted(chat).await.is_ok_and(|all| all >= most) {
         trip(chat, &burst_reason(chat)).await;
     }
 }
@@ -177,7 +239,7 @@ pub async fn history(
     let chat = chat(&state);
     let rows = sqlx::query(
         "SELECT l.id, l.user_id, u.display_name, u.username, l.name, l.size, l.counted, \
-         l.approved, l.by_admin, l.created_at \
+         l.by_admin, l.created_at \
          FROM upload_log l JOIN users u ON u.id = l.user_id ORDER BY l.id DESC LIMIT ?",
     )
     .bind(query.limit.unwrap_or(100).clamp(1, 500))
@@ -195,7 +257,6 @@ pub async fn history(
                 "name": row.get::<String, _>("name"),
                 "size": row.get::<i64, _>("size"),
                 "counted": row.get::<i64, _>("counted") != 0,
-                "approved": row.get::<i64, _>("approved") != 0,
                 "byAdmin": row.get::<i64, _>("by_admin") != 0,
                 "createdAt": row.get::<i64, _>("created_at"),
             })
